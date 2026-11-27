@@ -2,7 +2,9 @@
 // The state lives on the room (room.goal, archived into room.pastGoals), the admin
 // runs it with the group_goal tool, the user steers it from the goal endpoints,
 // and the relay wakes the admin when nothing runs and the goal is not done.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { GOAL_IDLE_NUDGES, SOURCE_KIND } from './constants.js'
@@ -25,6 +27,15 @@ const FEEDBACK_MAX = 1000
 const EVENT_TEXT_MAX = 300
 const EVENTS_MAX = 50
 const PAST_MAX = 5
+const STAGE_ID_MAX = 40
+const OUTPUTS_MAX = 12
+const OUTPUT_MAX = 200
+const GATE_ASK_MAX = 8
+const RUNS_DIR = 'runs'
+
+// A graph stage id doubles as the node's name in the pipeline contract.
+const STAGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const STAGE_KINDS = ['work', 'review', 'gate']
 
 const tooLong = (what, max) => `${what} is too long: at most ${max}.`
 const tooMany = (what, max) => `At most ${max} ${what}.`
@@ -33,6 +44,24 @@ const noGoal = room => `"${room.name}" has no goal. Start one with group_goal dr
 const wrongState = (room, goal, action, allowed) => `The goal of "${room.name}" is ${goal.status}; ${action} needs it to be ${allowed}.`
 const pausedRun = room => `The goal of "${room.name}" is paused. The user resumes it; until then, talk with the user and write their corrections in with revise.`
 const allPassed = room => `Every stage of "${room.name}" has passed. Call group_goal complete with the evidence and a summary.`
+
+const sha256 = text => createHash('sha256').update(text).digest('hex')
+
+// A gate binds files under the run's work directory; a path outside it is refused so a
+// signature can never vouch for a file the run does not own.
+function bindingOf(room, path) {
+  const root = room.workDir
+  if (typeof root !== 'string' || root === '') return { error: 'This group has no work directory, so a gate cannot bind artifacts.' }
+  const target = resolve(root, path)
+  if (target !== resolve(root) && !target.startsWith(`${resolve(root)}${sep}`)) {
+    return { error: `The gate artifact "${path}" is outside the group's work directory.` }
+  }
+  try {
+    return { path, sha256: createHash('sha256').update(readFileSync(target)).digest('hex') }
+  } catch {
+    return { error: `The gate artifact "${path}" cannot be read. Write it before the gate is signed.` }
+  }
+}
 
 export const TASK_LABEL = { pending: 'not started', working: 'working', reported: 'reported', done: 'done' }
 
@@ -59,8 +88,11 @@ export function archiveGoal(room) {
 
 function newGoal({ brief = '', title, by = 'user', event = 'draft' } = {}, now) {
   const text = String(brief).trim()
+  const id = goalId()
   const goal = {
-    id: goalId(),
+    schema: 2,
+    id,
+    runId: id,
     revision: 0,
     status: 'drafting',
     title: (title !== undefined && String(title).trim() !== '' ? String(title).trim() : text.split('\n')[0]).slice(0, TITLE_MAX),
@@ -69,6 +101,9 @@ function newGoal({ brief = '', title, by = 'user', event = 'draft' } = {}, now) 
     acceptance: '',
     constraints: [],
     stages: [],
+    active: [],
+    // Kept as a derived index (the first stage that is not passed) so old readers and
+    // older saved clients still show a linear goal; DAG logic never reads it.
     current: -1,
     nudges: 0,
     by,
@@ -83,12 +118,28 @@ function newGoal({ brief = '', title, by = 'user', event = 'draft' } = {}, now) 
   return goal
 }
 
+// A list of short strings from a tool argument: trimmed, deduplicated, capped.
+function cleanList(list, what, max, maxLength) {
+  if (list === undefined) return { list: [] }
+  if (!Array.isArray(list)) return { error: `${what} must be a list.` }
+  if (list.length > max) return { error: tooMany(what, max) }
+  const out = []
+  for (const item of list) {
+    const text = String(item ?? '').trim()
+    if (text === '') continue
+    if (text.length > maxLength) return { error: tooLong(what, maxLength) }
+    if (!out.includes(text)) out.push(text)
+  }
+  return { list: out }
+}
+
 // What every task's bot must be: a current member, named exactly. `memberOf`
 // resolves a name to the member or undefined; `memberNames` is for the refusal.
 function cleanStages(room, list, action, memberOf, memberNames) {
   if (!Array.isArray(list) || list.length === 0) return { error: required('stages', action) }
   if (list.length > STAGES_MAX) return { error: tooMany('stages', STAGES_MAX) }
   const stages = []
+  const ids = new Set()
   for (const [index, item] of list.entries()) {
     const n = index + 1
     const title = String(item?.title ?? '').trim()
@@ -97,8 +148,21 @@ function cleanStages(room, list, action, memberOf, memberNames) {
     const acceptance = String(item?.acceptance ?? '').trim()
     if (acceptance === '') return { error: required(`stage ${n} acceptance`, action) }
     if (acceptance.length > STAGE_ACCEPTANCE_MAX) return { error: tooLong(`stage ${n} acceptance`, STAGE_ACCEPTANCE_MAX) }
+    const kind = String(item?.kind ?? 'work').trim()
+    if (!STAGE_KINDS.includes(kind)) return { error: `stage ${n} kind must be one of ${STAGE_KINDS.join(', ')}.` }
+    let id = String(item?.id ?? '').trim()
+    if (id !== '' && (!STAGE_ID_RE.test(id) || id.length > STAGE_ID_MAX)) {
+      return { error: `stage ${n} id "${id}" may hold only letters, digits, dot, dash and underscore, at most ${STAGE_ID_MAX}.` }
+    }
+    if (id !== '' && ids.has(id)) return { error: `stage ${n} repeats the id "${id}".` }
+    if (id !== '') ids.add(id)
+    else id = ''
+    const needs = cleanList(item?.needs, `needs of stage ${n}`, STAGES_MAX, STAGE_ID_MAX)
+    if (needs.error !== undefined) return needs
     const items = Array.isArray(item?.tasks) ? item.tasks : []
-    if (items.length === 0) return { error: required(`stage ${n} tasks`, action) }
+    if (kind === 'gate') {
+      if (items.length > 0) return { error: `stage ${n} is a gate: only the user signs it, so it has no tasks.` }
+    } else if (items.length === 0) return { error: required(`stage ${n} tasks`, action) }
     if (items.length > TASKS_MAX) return { error: tooMany(`tasks in stage ${n}`, TASKS_MAX) }
     const tasks = []
     for (const entry of items) {
@@ -108,9 +172,21 @@ function cleanStages(room, list, action, memberOf, memberNames) {
       if (task.length > TASK_MAX) return { error: tooLong(`a task in stage ${n}`, TASK_MAX) }
       const bot = memberOf(name)
       if (bot === undefined) return { error: `${name} is not a member of "${room.name}". Members: ${memberNames.join(', ')}.` }
-      tasks.push({ botId: bot.id, task })
+      tasks.push({ botId: bot.id, botName: bot.name, task })
     }
-    stages.push({ title, acceptance, tasks })
+    const outputs = cleanList(item?.outputs, `outputs of stage ${n}`, OUTPUTS_MAX, OUTPUT_MAX)
+    if (outputs.error !== undefined) return outputs
+    const binds = cleanList(item?.binds, `binds of stage ${n}`, OUTPUTS_MAX, OUTPUT_MAX)
+    if (binds.error !== undefined) return binds
+    const rejectTargets = cleanList(item?.rejectTargets, `rejectTargets of stage ${n}`, STAGES_MAX, STAGE_ID_MAX)
+    if (rejectTargets.error !== undefined) return rejectTargets
+    const ask = cleanList(item?.ask, `ask of stage ${n}`, GATE_ASK_MAX, OUTPUT_MAX)
+    if (ask.error !== undefined) return ask
+    if (rejectTargets.list.length > 0 && kind !== 'gate') return { error: `stage ${n} has rejectTargets but is not a gate.` }
+    stages.push({
+      id, kind, title, acceptance, needs: needs.list, tasks,
+      outputs: outputs.list, binds: binds.list, rejectTargets: rejectTargets.list, ask: ask.list,
+    })
   }
   return { stages }
 }
@@ -138,20 +214,200 @@ function cleanFields(input, fields) {
   return {}
 }
 
-// A cleaned stage becomes a stored one: fresh ids, tasks pending unless the same
-// member had the same task in the stage this one replaces (a revise keeps it).
-function buildStage(goal, stage, position, previous, status) {
-  return {
-    id: `s${++goal.counter.stage}`,
+// A cleaned stage becomes a stored one. A missing id is generated from the goal's
+// counter; an explicit one is kept as the node's name in the pipeline contract.
+// Tasks pending unless the same member had the same task in a stage this one replaces.
+function buildStage(goal, stage, previous, status) {
+  let id = stage.id
+  if (id === '') id = `s${++goal.counter.stage}`
+  else {
+    const numbered = /^s(\d+)$/.exec(id)
+    if (numbered !== null) goal.counter.stage = Math.max(goal.counter.stage, Number(numbered[1]))
+  }
+  const built = {
+    id,
+    kind: stage.kind,
     title: stage.title,
     acceptance: stage.acceptance,
     status,
+    needs: [...stage.needs],
     tasks: stage.tasks.map((task) => {
-      const kept = previous?.tasks.find(old => old.botId === task.botId && old.task === task.task)
-      return { id: `t${++goal.counter.task}`, ...task, status: kept?.status ?? 'pending' }
+      const kept = previous.find(old => old.botId === task.botId && old.task === task.task)
+      return { id: `t${++goal.counter.task}`, botId: task.botId, task: task.task, status: kept?.status ?? 'pending' }
     }),
     reworks: 0,
   }
+  if (stage.outputs.length > 0) built.outputs = [...stage.outputs]
+  if (stage.kind === 'gate') {
+    built.gate = {
+      state: 'open',
+      approver: 'human',
+      ask: [...stage.ask],
+      binds: [...stage.binds],
+      rejectTargets: [...stage.rejectTargets],
+    }
+  }
+  return built
+}
+
+// The single source of truth for "which nodes are active": derived from statuses.
+// `current` stays only as the old linear index for older clients and readers.
+function syncActive(goal) {
+  goal.active = goal.stages.filter(stage => stage.status === 'active').map(stage => stage.id)
+  const open = goal.stages.findIndex(stage => stage.status !== 'passed')
+  goal.current = open === -1 ? goal.stages.length : open
+  return goal.active
+}
+
+// A node starts when every need has passed. A Bot may hold only one active node at a
+// time (checked statically on start/revise; this is the runtime backstop for old data).
+export function activateReady(goal) {
+  const byId = new Map(goal.stages.map(stage => [stage.id, stage]))
+  const activated = []
+  const blocked = []
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const stage of goal.stages) {
+      if (stage.status !== 'pending' && stage.status !== 'stale') continue
+      if (!stage.needs.every(id => byId.get(id)?.status === 'passed')) continue
+      if (stage.kind !== 'gate') {
+        const busy = stage.tasks.find(task => goal.stages.some(other => other !== stage && other.status === 'active'
+          && (other.tasks ?? []).some(held => held.botId === task.botId)))
+        if (busy !== undefined) {
+          blocked.push({ stage: stage.id, botId: busy.botId })
+          continue
+        }
+      }
+      stage.status = 'active'
+      if (stage.gate !== undefined) {
+        stage.gate.state = 'open'
+        for (const key of ['decision', 'by', 'at', 'note', 'artifactHash', 'bound']) delete stage.gate[key]
+      }
+      activated.push(stage.id)
+      changed = true
+    }
+  }
+  syncActive(goal)
+  return { activated, blocked }
+}
+
+// The whole graph is validated before it is stored: unique ids, needs that exist, no
+// cycle, and no Bot that could be handed two active nodes at once.
+export function validateGraph(stages) {
+  const byId = new Map()
+  for (const stage of stages) {
+    if (byId.has(stage.id)) return { error: `Two stages share the id "${stage.id}".` }
+    byId.set(stage.id, stage)
+  }
+  for (const stage of stages) {
+    for (const need of stage.needs) {
+      if (need === stage.id) return { error: `Stage "${stage.id}" needs itself.` }
+      if (!byId.has(need)) return { error: `Stage "${stage.id}" needs "${need}", which is not in this goal.` }
+    }
+  }
+  // Ancestor closure, which also finds a cycle.
+  const ancestors = new Map()
+  const visiting = new Set()
+  const walk = (id) => {
+    if (ancestors.has(id)) return ancestors.get(id)
+    if (visiting.has(id)) throw new Error(id)
+    visiting.add(id)
+    const set = new Set()
+    for (const need of byId.get(id).needs) {
+      set.add(need)
+      for (const far of walk(need)) set.add(far)
+    }
+    visiting.delete(id)
+    ancestors.set(id, set)
+    return set
+  }
+  try {
+    for (const stage of stages) walk(stage.id)
+  } catch (error) {
+    return { error: `The stages form a cycle through "${String(error.message)}".` }
+  }
+  const owners = new Map()
+  for (const stage of stages) {
+    for (const task of stage.tasks ?? []) {
+      if (!owners.has(task.botId)) owners.set(task.botId, { name: task.botName, stages: [] })
+      owners.get(task.botId).stages.push(stage)
+    }
+  }
+  for (const owner of owners.values()) {
+    for (let i = 0; i < owner.stages.length; i++) {
+      for (let j = i + 1; j < owner.stages.length; j++) {
+        const a = owner.stages[i]
+        const b = owner.stages[j]
+        if (ancestors.get(b.id).has(a.id) || ancestors.get(a.id).has(b.id)) continue
+        return {
+          error: `${owner.name} would hold two active stages at once: ${a.id} and ${b.id}. One Bot can hold a single active stage; make one need the other.`,
+        }
+      }
+    }
+  }
+  return {}
+}
+
+export function stageById(goal, id) {
+  return goal.stages.find(stage => stage.id === id)
+}
+
+// A tool names one node by id; without a name the goal must have exactly one active
+// node of the allowed kinds, otherwise the refusal lists the choices.
+function resolveStage(goal, ref, { work = false } = {}) {
+  const text = String(ref ?? '').trim()
+  if (text !== '') {
+    const exact = stageById(goal, text)
+    if (exact !== undefined) {
+      if (work && exact.kind === 'gate') return { error: `"${exact.id}" is a gate: only the user signs it, and it has no tasks.` }
+      return { stage: exact }
+    }
+    if (/^\d+$/.test(text)) {
+      const numbered = goal.stages[Number(text) - 1]
+      if (numbered !== undefined) return { stage: numbered }
+    }
+    return { error: `The goal has no stage "${text}". Stages: ${goal.stages.map(stage => stage.id).join(', ')}.` }
+  }
+  const active = goal.stages.filter(stage => stage.status === 'active' && (!work || stage.kind !== 'gate'))
+  if (active.length === 1) return { stage: active[0] }
+  if (active.length > 1) return { error: `Which stage? The goal has several active stages: ${active.map(stage => stage.id).join(', ')}.` }
+  if (goal.stages.every(stage => stage.status === 'passed')) return { passed: true }
+  const waiting = goal.stages.filter(stage => stage.status === 'pending' || stage.status === 'stale')
+  return { error: `No stage is active yet. Waiting on: ${waiting.map(stage => `${stage.id} (needs ${stage.needs.join(', ')})`).join('; ')}.` }
+}
+
+// Every node reachable from `id` down the edges, not counting `id` itself.
+function descendantsOf(goal, id) {
+  const byId = new Map(goal.stages.map(stage => [stage.id, stage]))
+  const out = new Set()
+  let frontier = [id]
+  while (frontier.length > 0) {
+    const next = []
+    for (const parent of frontier) {
+      for (const stage of goal.stages) {
+        if (out.has(stage.id) || stage.id === id || !stage.needs.includes(parent)) continue
+        out.add(stage.id)
+        next.push(stage.id)
+      }
+    }
+    frontier = next
+  }
+  for (const stageId of out) if (!byId.has(stageId)) out.delete(stageId)
+  return [...out]
+}
+
+function isAncestor(goal, ancestorId, stage) {
+  return descendantsOf(goal, ancestorId).includes(stage.id)
+}
+
+function markStale(stage, now, reason) {
+  stage.status = 'stale'
+  if (stage.gate !== undefined) {
+    stage.gate.state = 'open'
+    for (const key of ['decision', 'by', 'at', 'note', 'artifactHash', 'bound']) delete stage.gate[key]
+  }
+  stage.history = [...(stage.history ?? []), { at: now, kind: 'stale', text: reason }].slice(-EVENTS_MAX)
 }
 
 export function draftGoal(room, { brief = '', title, by = 'user' } = {}, now = Date.now()) {
@@ -192,26 +448,43 @@ export function startGoal(room, input, by, memberOf, memberNames, now = Date.now
   if (rules.error !== undefined) return rules
   const cleaned = cleanStages(room, input.stages, 'start', memberOf, memberNames)
   if (cleaned.error !== undefined) return cleaned
-  if (goal?.status === 'complete' || goal?.status === 'stopped') archiveGoal(room)
   const draft = room.goal?.status === 'drafting' ? room.goal : undefined
   const next = draft ?? newGoal({ by, event: undefined }, now)
+  // Build and validate the whole graph before anything is stored: a refused start
+  // leaves no goal (and no half-written draft) behind.
+  const scratch = { counter: { stage: next.counter.stage, task: next.counter.task } }
+  const stages = cleaned.stages.map(stage => buildStage(scratch, stage, [], 'pending'))
+  const graph = validateGraph(stages)
+  if (graph.error !== undefined) return graph
+  if (goal?.status === 'complete' || goal?.status === 'stopped') archiveGoal(room)
+  next.counter = scratch.counter
   if (draft === undefined) room.goal = next
+  next.schema = 2
+  next.runId = next.runId ?? next.id
   next.status = 'active'
   next.objective = objective
   next.acceptance = acceptance
   next.constraints = rules.constraints ?? []
   next.title = String(input.title ?? '').trim() || next.title || objective.split('\n')[0].slice(0, TITLE_MAX)
   delete next.brief
-  next.stages = cleaned.stages.map((stage, index) => buildStage(next, stage, index, undefined, index === 0 ? 'active' : 'pending'))
-  next.current = 0
+  next.stages = stages
+  if (typeof room.workDir === 'string' && room.workDir !== '') next.runDir = join(room.workDir, RUNS_DIR, next.runId)
   next.startedAt = now
   delete next.endedAt
   delete next.summary
   delete next.evidence
   delete next.reason
   delete next.pausedBy
+  const ready = activateReady(next)
   touchGoal(next, { kind: 'start', by }, now)
-  return { goal: next, reply: { event: 'start', title: next.title, stage: 1, count: next.stages.length, next: next.stages[0].title } }
+  const first = next.stages.find(stage => stage.id === ready.activated[0])
+  return {
+    goal: next,
+    reply: {
+      event: 'start', title: next.title, stage: first === undefined ? 0 : next.stages.indexOf(first) + 1,
+      count: next.stages.length, ...(first !== undefined ? { next: first.title } : {}),
+    },
+  }
 }
 
 export function reviseGoal(room, input, by, memberOf, memberNames, now = Date.now()) {
@@ -228,25 +501,33 @@ export function reviseGoal(room, input, by, memberOf, memberNames, now = Date.no
   const rules = cleanConstraints(input.constraints, 'revise')
   if (rules.error !== undefined) return rules
   // Everything validates before anything changes: a refused revise leaves the goal as it was.
-  let cleaned
-  let keep = []
+  let replacement
+  let stages
   if (input.stages !== undefined) {
-    cleaned = cleanStages(room, input.stages, 'revise', memberOf, memberNames)
+    const cleaned = cleanStages(room, input.stages, 'revise', memberOf, memberNames)
     if (cleaned.error !== undefined) return cleaned
-    keep = goal.stages.slice(0, Math.max(0, goal.current))
-    if (keep.length + cleaned.stages.length > STAGES_MAX) return { error: tooMany('stages', STAGES_MAX) }
+    const keep = goal.stages.filter(stage => stage.status === 'passed')
+    const previous = goal.stages.filter(stage => stage.status !== 'passed').flatMap(stage => stage.tasks ?? [])
+    const scratch = { counter: { stage: goal.counter.stage, task: goal.counter.task } }
+    replacement = cleaned.stages.map(stage => buildStage(scratch, stage, previous, 'pending'))
+    // A revise that names no edges rebuilds the old linear chain between its own
+    // stages, so a caller that never learned about needs keeps working.
+    if (cleaned.stages.length > 1 && cleaned.stages.every(stage => stage.needs.length === 0)) {
+      for (let i = 1; i < replacement.length; i++) replacement[i].needs = [replacement[i - 1].id]
+    }
+    if (keep.length + replacement.length > STAGES_MAX) return { error: tooMany('stages', STAGES_MAX) }
+    stages = [...keep, ...replacement]
+    const graph = validateGraph(stages)
+    if (graph.error !== undefined) return graph
+    goal.counter = scratch.counter
   }
   if (input.title !== undefined && String(input.title).trim() !== '') goal.title = String(input.title).trim()
   if (input.objective !== undefined) goal.objective = String(input.objective).trim()
   if (input.acceptance !== undefined) goal.acceptance = String(input.acceptance).trim()
   if (rules.constraints !== undefined) goal.constraints = rules.constraints
-  if (cleaned !== undefined) {
-    const previous = goal.stages[goal.current]
-    const replacement = cleaned.stages.map((stage, index) => {
-      const position = keep.length + index
-      return buildStage(goal, stage, position, position === goal.current ? previous : undefined, position === goal.current ? 'active' : 'pending')
-    })
-    goal.stages = [...keep, ...replacement]
+  if (stages !== undefined) {
+    goal.stages = stages
+    activateReady(goal)
   }
   touchGoal(goal, { kind: 'revise', by, text: headOf(reason, EVENT_TEXT_MAX) }, now)
   return { goal, reply: { event: 'revise', title: goal.title, count: goal.stages.length, text: reason } }
@@ -256,15 +537,16 @@ export function taskGoal(room, input, by, memberOf, memberNames, now = Date.now(
   const goal = room.goal
   if (goal === undefined) return { error: noGoal(room) }
   if (goal.status !== 'active') return { error: wrongState(room, goal, 'task', 'active') }
-  const number = input.stage === undefined ? goal.current + 1 : Number(input.stage)
-  const stage = Number.isInteger(number) ? goal.stages[number - 1] : undefined
-  if (stage === undefined) return { error: `The goal of "${room.name}" has no stage ${number}.` }
+  const picked = resolveStage(goal, input.stageId ?? input.stage, { work: true })
+  if (picked.error !== undefined) return picked
+  if (picked.passed === true) return { error: allPassed(room) }
+  const stage = picked.stage
   const name = String(input.bot ?? '').trim()
   if (name === '') return { error: required('bot', 'task') }
   const bot = memberOf(name)
   if (bot === undefined) return { error: `${name} is not a member of "${room.name}". Members: ${memberNames.join(', ')}.` }
   const task = stage.tasks.find(item => item.botId === bot.id)
-  if (task === undefined) return { error: `${name} has no task in stage ${number} of "${room.name}".` }
+  if (task === undefined) return { error: `${name} has no task in stage "${stage.id}" of "${room.name}".` }
   const status = input.status === undefined ? undefined : String(input.status)
   const note = input.note === undefined ? undefined : String(input.note).trim()
   if (status === undefined && note === undefined) return { error: required('status or note', 'task') }
