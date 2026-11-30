@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as core from './engine/core.js'
 import { createJournal } from './engine/journal.js'
 import { EVENT } from './engine/events.js'
@@ -93,11 +94,12 @@ function defaultRunCheck({ cmd, cwd, timeoutMs }) {
   return { exitCode, output }
 }
 
-function fillCommand(cmd, { artifact, dir, needs }) {
+function fillCommand(cmd, { artifact, dir, needs = [] }) {
   return String(cmd)
     .replaceAll('{artifact}', artifact === undefined ? '' : shellQuote(artifact))
     .replaceAll('{dir}', shellQuote(dir))
-    .replaceAll('{needs}', needs.map(shellQuote).join(' '))
+    // `{needs}` is the upstream node id list the DoD scripts expect, not file paths.
+    .replaceAll('{needs}', shellQuote(needs.join(',')))
 }
 
 function renderBrief({ pipeline, state, node, workDir, artifacts }) {
@@ -153,8 +155,12 @@ export function createEngineAdapter({
   const journal = givenJournal ?? createJournal({ dir, now })
   journal.load()
   const runDir = givenJournal?.dir ?? dir
-  const workRoot = room?.workDir ?? root ?? process.cwd()
-  const toolsRoot = toolsDir ?? join(root ?? process.cwd(), 'tools')
+  // The pipeline's DoD commands are relative to the repository root (`node tools/x.mjs`).
+  // Default to the checkout this plugin lives in; a packaged install can pass `root`.
+  const ownRoot = fileURLToPath(new URL('../../..', import.meta.url))
+  const scriptRoot = root ?? (toolsDir === undefined
+    ? (existsSync(join(ownRoot, 'tools')) ? ownRoot : process.cwd())
+    : resolve(toolsDir, '..'))
   const taskFile = join(runDir, 'tasks.json')
 
   // Engine task id -> the DS Bot task it was dispatched as. Persisted so a restart
@@ -167,7 +173,10 @@ export function createEngineAdapter({
     // no map yet, or a torn file: dispatch writes the file again on the next task
   }
   const gateReminders = new Set()
-  const nodeDirOf = nodeId => join(workRoot, nodeId)
+  // A node works in its own directory under the run directory: the DoD scripts find
+  // run.json by walking up from there, and `<runDir>/<nodeId>/meta.json` is where the
+  // adapter looks when a task reports.
+  const nodeDirOf = nodeId => join(runDir, nodeId)
 
   const log = message => {
     if (warn !== undefined) warn(message)
@@ -194,7 +203,7 @@ export function createEngineAdapter({
     for (const node of state.pipeline?.nodes ?? []) {
       if ((node.outputs ?? []).includes(path)) return join(nodeDirOf(node.id), path)
     }
-    return join(workRoot, path)
+    return join(runDir, path)
   }
 
   // What a node claims it produced. meta.json is the node's own declaration; the
@@ -490,7 +499,7 @@ export function createEngineAdapter({
       for (const path of targets) {
         verdict = checkRunner({
           cmd: fillCommand(entry.cmd, { artifact: path === undefined ? undefined : resolve(dir, path), dir, needs: [] }),
-          cwd: resolve(toolsRoot, '..'),
+          cwd: scriptRoot,
           timeoutMs: entry.timeoutMs,
         })
         if (Number(verdict.exitCode) !== entry.expectExit) break
@@ -503,7 +512,7 @@ export function createEngineAdapter({
   function runForbidden(node) {
     const state = journal.state()
     const registry = state.pipeline?.forbiddenRegistry ?? {}
-    const needs = upstreamArtifacts(state, node).map(item => item.full)
+    const needs = [...node.needs]
     const { dir } = artifactListOf(node)
     const hits = []
     for (const item of node.dod?.forbidden ?? []) {
@@ -511,7 +520,7 @@ export function createEngineAdapter({
       if (entry === undefined) continue
       const verdict = checkRunner({
         cmd: fillCommand(entry.cmd, { artifact: undefined, dir, needs }),
-        cwd: resolve(toolsRoot, '..'),
+        cwd: scriptRoot,
         timeoutMs: entry.timeoutMs,
       })
       if (Number(verdict.exitCode) !== entry.expectExit) {
@@ -754,7 +763,7 @@ export function createEngineAdapter({
   const adapter = {
     dir: runDir,
     pump: async () => {
-      while (pending.size > 0) await Promise.all([...pending])
+      while (pending.size > 0) await Promise.all(pending)
       return pump.pump()
     },
     start,

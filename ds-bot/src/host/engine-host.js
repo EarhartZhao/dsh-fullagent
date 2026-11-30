@@ -9,7 +9,12 @@ const safe = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_')
 export function install(rt) {
   rt.engines = new Map()
 
-  const runDirOf = roomId => join(rt.home, 'engine', safe(roomId))
+  // The run lives inside the room's own folder so every task it dispatches passes
+  // startTask's "stay inside the group folder" check, and the DoD scripts that walk
+  // up from a node directory find run.json.
+  const runDirOf = room => (room?.workDir === undefined
+    ? join(rt.home, 'engine', safe(room?.id ?? 'room'))
+    : join(room.workDir, '.dsh', 'engine', safe(room.id)))
 
   // Creates or returns the room's adapter. `pipeline` is the parsed definition the
   // caller already has; it is only needed to start a run, not to recover one.
@@ -22,7 +27,7 @@ export function install(rt) {
       rt,
       room,
       pipeline: options.pipeline,
-      dir: options.dir ?? runDirOf(roomId),
+      dir: options.dir ?? runDirOf(room),
       ...(options.root === undefined ? {} : { root: options.root }),
       ...(options.toolsDir === undefined ? {} : { toolsDir: options.toolsDir }),
       save: () => rt.save(),
