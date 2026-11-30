@@ -832,6 +832,8 @@ export function install(rt) {
   async function deleteRoom(id) {
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
+    // The run's adapter must stop its timer and its journal before the room goes.
+    rt.closeEngine?.(id)
     // Before the group's Sessions leave the state, which the archive reads.
     const archived = rt.archiveGroupMemory(room)
     await rt.stopRoomTasks?.(room.id, 'group deleted')

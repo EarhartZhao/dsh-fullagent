@@ -49,7 +49,8 @@ function cleanForbidden(value) {
 function cleanAsk(value, id) {
   const out = []
   for (const item of list(value)) {
-    const q = text(typeof item === 'string' ? item : item?.q)
+    // `q` is the documented field; `question` is the panel's own name for it.
+    const q = text(typeof item === 'string' ? item : item?.q ?? item?.question)
     if (q === '') continue
     const ifRejected = text(item?.ifRejected)
     if (ifRejected === '') fail('IllegalGraph', `Gate "${id}" has an ask without ifRejected: "${q}".`, { node: id, ask: q })

@@ -2,9 +2,14 @@
 // so a Promise.all of twenty reports cannot interleave between the seq read and the
 // write. This is the only file in the engine that touches the disk or the clock.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { apply, emptyState, snapshot } from './core.js'
 import { EVENT, fail } from './events.js'
+
+// One journal per run directory, even if several callers ask while the process runs.
+// Two instances would each hold their own `seq` and silently lose updates, which is
+// exactly the double-writer bug the single writer exists to prevent.
+const journals = new Map()
 
 const clone = value => JSON.parse(JSON.stringify(value))
 
@@ -33,6 +38,9 @@ function readLog(logPath) {
 
 export function createJournal({ dir, now = () => Date.now() } = {}) {
   if (typeof dir !== 'string' || dir === '') fail('IllegalJournal', 'createJournal needs a run directory.', {})
+  const key = resolve(dir)
+  const existing = journals.get(key)
+  if (existing !== undefined) return existing
   mkdirSync(dir, { recursive: true })
   const logPath = join(dir, 'events.jsonl')
   const cachePath = join(dir, 'run.json')
@@ -96,7 +104,7 @@ export function createJournal({ dir, now = () => Date.now() } = {}) {
     return { seq: written[0]?.seq ?? null, duplicate: written.length === 0 }
   }
 
-  return {
+  const journal = {
     dir,
     logPath,
     load,
@@ -108,4 +116,6 @@ export function createJournal({ dir, now = () => Date.now() } = {}) {
     state: () => state,
     flush: () => undefined,
   }
+  journals.set(key, journal)
+  return journal
 }

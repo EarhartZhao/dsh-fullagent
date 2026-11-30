@@ -1363,6 +1363,17 @@ export function install(rt) {
   ctx.tools.guard((exec) => {
     if (!rt.isBotSession(exec.agent?.id)) return undefined
     if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`
+    // A room driven by the engine owns its goal materialized view; letting a Bot run
+    // group_goal there would be a second writer over the same panel.
+    if (exec.name === 'group_goal') {
+      const owner = rt.groupOwners?.get(exec.agent?.id)
+      const task = owner === undefined ? rt.taskBySession?.(exec.agent?.id) : undefined
+      const roomId = owner?.roomId ?? task?.task?.roomId
+      const engineRoom = roomId === undefined ? undefined : rt.roomOf?.(roomId)
+      if (engineRoom?.engine !== undefined) {
+        return 'This group chat is driven by the engine, so group_goal cannot change it. Sign or reject gates from the goal panel; the engine advances the work.'
+      }
+    }
     if (rt.taskOwners?.has(exec.agent?.id)) {
       if (exec.name === 'browser_handoff') return 'Background tasks cannot hand the browser to the user. Report back to your own chat so it can ask the user to take over.'
       if (SCHEDULE_TARGET_TOOLS.includes(exec.name)) return 'Background tasks cannot create or change schedules on a temporary task session. Report back to your own chat so it can manage schedules there.'

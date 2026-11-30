@@ -1,0 +1,776 @@
+// The engine adapter: the only place where a Run meets DS Bot. It owns the journal,
+// the pump and the task dispatch map; the core stays pure and knows nothing about
+// Sessions. Every write to engine state goes through `journal.commit` — the adapter
+// never edits the snapshot by hand.
+//
+// Layout of a node's work:
+//   <room.workDir>/<nodeId>/<output>   the files the node writes
+//   <room.workDir>/<nodeId>/meta.json  optional {artifacts:[{path,sha256}]}
+// Artifact paths in events stay node-relative (as the pipeline declares them); the
+// physical file is resolved through the node that produced it.
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
+import * as core from './engine/core.js'
+import { createJournal } from './engine/journal.js'
+import { EVENT } from './engine/events.js'
+import { createPump } from './pump.js'
+
+const ACTIVE_TASK = new Set(['queued', 'working', 'blocked'])
+const DONE_TASK = new Set(['reported', 'failed', 'handback', 'lost'])
+const REPORTABLE_TASK = new Set(['queued', 'working', 'blocked'])
+const MAX_ACTIVATE_PER_STEP = 1000
+
+const sha256 = text => createHash('sha256').update(text).digest('hex')
+const shellQuote = value => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`
+const shortHash = value => (typeof value === 'string' && value.length >= 12 ? value.slice(0, 12) : String(value ?? ''))
+
+// A directory output is hashed as a manifest of its files, so `wireframes/` and
+// `adr/` still produce one stable sha256 for the signature to bind.
+export function hashPath(path) {
+  if (!existsSync(path)) return undefined
+  const info = statSync(path)
+  if (info.isFile()) return sha256(readFileSync(path))
+  const lines = []
+  const walk = (dir, prefix) => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name)
+      const rel = prefix === '' ? name : `${prefix}/${name}`
+      const child = statSync(full)
+      if (child.isDirectory()) walk(full, rel)
+      else lines.push(`${rel} ${sha256(readFileSync(full))}`)
+    }
+  }
+  walk(path, '')
+  return sha256(lines.join('\n'))
+}
+
+// The narrow review schema: checklist items with id, status and evidence. Anything
+// outside it is a malformed review, not something to guess at.
+export function parseReviewYaml(text) {
+  const checklist = []
+  let current = null
+  let inChecklist = false
+  const unquote = value => {
+    const trimmed = String(value ?? '').trim()
+    const quoted = trimmed.match(/^(['"])(.*)\1$/)
+    return quoted === null ? trimmed : quoted[2]
+  }
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/\s+$/, '')
+    if (/^\s*(#.*)?$/.test(line)) continue
+    if (/^checklist\s*:\s*$/.test(line)) {
+      inChecklist = true
+      continue
+    }
+    if (!inChecklist) continue
+    const start = line.match(/^\s*-\s+id\s*:\s*(.+)$/)
+    if (start !== null) {
+      current = { id: unquote(start[1]) }
+      checklist.push(current)
+      continue
+    }
+    const pair = line.match(/^\s+(id|status|evidence)\s*:\s*(.*)$/)
+    if (pair !== null && current !== null) current[pair[1]] = unquote(pair[2])
+  }
+  if (checklist.length === 0) throw new Error('reviews/<node>.yaml needs a checklist with at least one item')
+  return { checklist }
+}
+
+function defaultRunCheck({ cmd, cwd, timeoutMs }) {
+  const script = cmd.match(/^\s*node\s+(?:--\S+\s+)*(\S+\.(?:mjs|cjs|js))/)
+  if (script !== null) {
+    const file = isAbsolute(script[1]) ? script[1] : resolve(cwd, script[1])
+    // A missing script is a definition failure, never a pass: M1 day one would
+    // otherwise turn every DoD green before a single check is written.
+    if (!existsSync(file)) return { exitCode: 'ENOENT', missing: true, output: `missing script ${file}` }
+  }
+  const result = spawnSync(cmd, { cwd, shell: true, timeout: timeoutMs, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+  if (result.error?.code === 'ENOENT') return { exitCode: 'ENOENT', missing: true, output: String(result.error.message ?? '') }
+  const exitCode = result.status === null ? 2 : result.status
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim().split('\n')[0] ?? ''
+  return { exitCode, output }
+}
+
+function fillCommand(cmd, { artifact, dir, needs }) {
+  return String(cmd)
+    .replaceAll('{artifact}', artifact === undefined ? '' : shellQuote(artifact))
+    .replaceAll('{dir}', shellQuote(dir))
+    .replaceAll('{needs}', needs.map(shellQuote).join(' '))
+}
+
+function renderBrief({ pipeline, state, node, workDir, artifacts }) {
+  const lines = [
+    `Engine run "${state.runId}" of pipeline "${pipeline?.pipeline ?? ''}", node "${node.id}" (${node.kind}).`,
+    `You are the ${node.owner} agent responsible for this node. Work inside ${workDir}.`,
+    node.kind === 'review'
+      ? `Review the upstream work of "${node.reviewOf}". Write reviews/${node.id}.yaml with checklist: ${node.checklist.join(', ')}. Every item needs status pass|fail and evidence (path:line or command + exit code).`
+      : `Write exactly these outputs, no more and no less: ${node.outputs.join(', ')}.`,
+    node.needs.length > 0 ? `This node needs: ${node.needs.join(', ')}. Read their outputs before you start.` : 'This is a root node; no upstream work.',
+  ]
+  if (artifacts.length > 0) {
+    lines.push('Upstream artifacts already accepted:')
+    for (const item of artifacts) {
+      lines.push(`- ${item.path} (${item.node}${item.sha256 === null ? '' : `, sha256 ${shortHash(item.sha256)}`})`)
+    }
+  }
+  if ((node.dod?.machine ?? []).length > 0) lines.push(`DoD checks: ${(node.dod.machine ?? []).join(', ')}.`)
+  if ((node.dod?.machine ?? []).some(id => !id.startsWith('file:'))) {
+    lines.push('The engine runs these checks itself when you finish; do not fake their output.')
+  }
+  if ((node.dod?.forbidden ?? []).length > 0) lines.push(`Forbidden: ${node.dod.forbidden.map(item => item.rule).join(', ')}.`)
+  lines.push('When the work is done, end your turn with a short summary. The engine verifies the files, records their hashes and advances the run; you do not report status yourself.')
+  return lines.join('\n')
+}
+
+export function createEngineAdapter({
+  rt,
+  room,
+  pipeline,
+  dir,
+  root,
+  toolsDir,
+  journal: givenJournal,
+  now = () => Date.now(),
+  runId = () => `run-${now()}`,
+  hashFile = hashPath,
+  runCheck,
+  readReview,
+  startTask,
+  groupSessionFor,
+  notify,
+  save,
+  warn,
+  materialize = true,
+  gateTimeoutMs = 0,
+  setTimer,
+  clearTimer,
+} = {}) {
+  if (givenJournal === undefined && (typeof dir !== 'string' || dir === '')) {
+    throw new Error('createEngineAdapter needs a run directory or a journal')
+  }
+  const journal = givenJournal ?? createJournal({ dir, now })
+  journal.load()
+  const runDir = givenJournal?.dir ?? dir
+  const workRoot = room?.workDir ?? root ?? process.cwd()
+  const toolsRoot = toolsDir ?? join(root ?? process.cwd(), 'tools')
+  const taskFile = join(runDir, 'tasks.json')
+
+  // Engine task id -> the DS Bot task it was dispatched as. Persisted so a restart
+  // can still match `task.completed` back to the right node without re-dispatching.
+  const dispatched = new Map()
+  try {
+    const saved = JSON.parse(readFileSync(taskFile, 'utf8'))
+    for (const [key, value] of Object.entries(saved)) dispatched.set(key, value)
+  } catch {
+    // no map yet, or a torn file: dispatch writes the file again on the next task
+  }
+  const gateReminders = new Set()
+  const nodeDirOf = nodeId => join(workRoot, nodeId)
+
+  const log = message => {
+    if (warn !== undefined) warn(message)
+    else rt?.warn?.(`ds-bot: engine: ${message}`)
+  }
+
+  function saveMap() {
+    mkdirSync(runDir, { recursive: true })
+    const plain = Object.fromEntries(dispatched)
+    const temp = `${taskFile}.${process.pid}.tmp`
+    writeFileSync(temp, JSON.stringify(plain, null, 2))
+    renameSync(temp, taskFile)
+  }
+
+  function nodeOf(nodeId) {
+    return journal.state().pipeline?.nodes?.find(node => node.id === nodeId)
+  }
+
+  // Artifact paths are node-relative; find the node that owns one. A registered
+  // artifact knows its owner; before the first report, search the declared outputs.
+  function physicalOf(state, path) {
+    const owner = state.artifacts[path]?.nodeId
+    if (owner !== undefined) return join(nodeDirOf(owner), path)
+    for (const node of state.pipeline?.nodes ?? []) {
+      if ((node.outputs ?? []).includes(path)) return join(nodeDirOf(node.id), path)
+    }
+    return join(workRoot, path)
+  }
+
+  // What a node claims it produced. meta.json is the node's own declaration; the
+  // output list from the pipeline is the contract the closure check compares it to.
+  function artifactListOf(node) {
+    const nodeDir = nodeDirOf(node.id)
+    try {
+      const meta = JSON.parse(readFileSync(join(nodeDir, 'meta.json'), 'utf8'))
+      const declared = (Array.isArray(meta.artifacts) ? meta.artifacts : [])
+        .map(item => String(item?.path ?? '').trim()).filter(path => path !== '')
+      if (declared.length > 0) return { dir: nodeDir, paths: declared }
+    } catch {
+      // no meta.json: fall back to the declared outputs and let the closure check talk
+    }
+    return { dir: nodeDir, paths: [...node.outputs] }
+  }
+
+  function upstreamArtifacts(state, node) {
+    const out = []
+    for (const need of node.needs) {
+      const upstream = state.nodes[need]
+      if (upstream === undefined) continue
+      for (const path of upstream.outputs) {
+        const full = physicalOf(state, path)
+        if (!existsSync(full)) continue
+        out.push({ node: need, path, full, sha256: state.artifacts[path]?.sha256 ?? null })
+      }
+    }
+    return out
+  }
+
+  function view() {
+    const state = journal.state()
+    const nodes = state.nodeOrder.map(id => state.nodes[id]).filter(Boolean).map(node => ({
+      id: node.id,
+      kind: node.kind,
+      owner: node.owner,
+      status: node.status,
+      blockedReason: node.blockedReason,
+      attempt: node.attempt,
+      taskId: node.taskId,
+      group: node.blockedReason === null ? null : core.blockedGroupOf(node.blockedReason),
+      artifacts: node.artifacts.map(item => ({ path: item.path, sha256: item.sha256 })),
+    }))
+    const gates = Object.values(state.gates).map(gate => {
+      const bound = (gate.decision?.bound ?? gate.baseline ?? []).map(item => ({ path: item.path, sha256: item.sha256 }))
+      return {
+        gateId: gate.id,
+        state: gate.state,
+        ask: gate.ask.map(item => ({ q: item.q, ifRejected: item.ifRejected })),
+        binds: gate.binds,
+        bound,
+        ifRejected: gate.ask.map(item => item.ifRejected),
+        hashPreview: bound.map(item => shortHash(item.sha256)).join(' · '),
+        decision: gate.decision === null ? null : { by: gate.decision.by, note: gate.decision.note ?? null },
+      }
+    })
+    const attention = Object.values(state.attention)
+      .filter(item => item.answered === null)
+      .map(item => ({ id: item.id, nodeId: item.nodeId, question: item.question, options: item.options, reason: item.reason }))
+    const count = status => nodes.filter(node => node.status === status).length
+    return {
+      runId: state.runId,
+      pipeline: state.pipeline?.pipeline ?? null,
+      policyVersion: state.policyVersion,
+      status: state.status,
+      progress: {
+        total: nodes.length,
+        passed: count('passed'),
+        active: count('active'),
+        blocked: count('blocked'),
+        stale: count('stale'),
+        changesRequested: count('changes_requested'),
+      },
+      nodes,
+      gates,
+      cards: gates,
+      attention,
+      tasks: Object.values(state.tasks).map(task => ({
+        taskId: task.id,
+        nodeId: task.nodeId,
+        status: task.status,
+        generation: task.generation,
+        rtTaskId: dispatched.get(task.id)?.rtTaskId ?? null,
+      })),
+    }
+  }
+
+  // `room.engine` is a projection, not a second source of truth: it is rebuilt from
+  // the journal after every step so the panel and the gate card never drift.
+  function sync() {
+    const model = view()
+    if (!materialize || room === undefined || room === null) return model
+    room.engine = { ...model, updatedAt: now() }
+    return model
+  }
+
+  async function persist() {
+    if (save !== undefined) await save()
+    else await rt?.save?.()
+  }
+
+  function notifyUser(text, card) {
+    if (notify !== undefined) return notify(text, card)
+    if (typeof rt?.notifyUser === 'function') return rt.notifyUser(text, card === undefined ? {} : { card })
+    if (room !== undefined && typeof rt?.logRoom === 'function') {
+      return rt.logRoom(room, { who: 'DS Bot', kind: 'notice', reason: 'engine', text, ...(card === undefined ? {} : { card }) })
+    }
+    rt?.warn?.(`ds-bot: engine: ${text}`)
+  }
+
+  function cardOf(gateId) {
+    return view().cards.find(card => card.gateId === gateId)
+  }
+
+  async function openGate(effect) {
+    const state = journal.state()
+    const gate = state.gates[effect.gateId]
+    const card = cardOf(effect.gateId) ?? { gateId: effect.gateId, ask: effect.ask ?? [], binds: effect.binds ?? [], bound: [], ifRejected: effect.ifRejected ?? [], hashPreview: '' }
+    const questions = (gate?.ask ?? effect.ask ?? []).map(item => `- ${item.q}（不签：${item.ifRejected}）`).join('\n')
+    notifyUser(`门禁 ${effect.gateId} 待你决定。\n${questions}\n绑定工件：${(gate?.binds ?? effect.binds ?? []).join(', ')}`, card)
+    if (gateTimeoutMs > 0 && !gateReminders.has(effect.gateId)) {
+      gateReminders.add(effect.gateId)
+      pump.arm(now() + gateTimeoutMs)
+    }
+  }
+
+  async function dispatchTask(effect) {
+    const state = journal.state()
+    const node = nodeOf(effect.node)
+    if (node === undefined) throw new Error(`unknown node "${effect.node}"`)
+    const dispatcher = startTask ?? rt?.startTask
+    if (typeof dispatcher !== 'function') {
+      // A host without task dispatch (the seam harness) can still activate nodes;
+      // refusing to invent a task keeps the node visibly active instead of failed.
+      log(`no task dispatcher for ${effect.taskId}; node ${effect.node} stays active`)
+      return undefined
+    }
+    const bot = rt?.botOf?.(effect.agentId)
+    if (bot === undefined && rt?.botOf !== undefined) throw new Error(`unknown agent "${effect.agentId}"`)
+    let sessionId
+    if (groupSessionFor !== undefined) sessionId = await groupSessionFor(effect.agentId, room)
+    else if (typeof rt?.groupSessionFor === 'function') sessionId = await rt.groupSessionFor(room, bot)
+    else if (room?.sessions?.[effect.agentId] !== undefined) sessionId = room.sessions[effect.agentId]
+    else if (typeof rt?.sessionOfRoom === 'function') sessionId = rt.sessionOfRoom(room)
+    else sessionId = room?.id
+    if (sessionId === undefined) throw new Error(`no Session for "${effect.agentId}"`)
+    const nodeDir = nodeDirOf(node.id)
+    mkdirSync(nodeDir, { recursive: true })
+    const brief = renderBrief({
+      pipeline: state.pipeline,
+      state,
+      node,
+      workDir: nodeDir,
+      artifacts: upstreamArtifacts(state, node),
+    })
+    const title = `[${effect.taskId}] ${node.id}`
+    const started = await dispatcher(sessionId, { title, brief, workdir: nodeDir })
+    const rtTaskId = started?.task?.id ?? started?.id ?? started
+    dispatched.set(effect.taskId, {
+      rtTaskId,
+      nodeId: node.id,
+      sessionId: started?.sessionId ?? sessionId,
+      workDir: nodeDir,
+      title,
+      at: now(),
+    })
+    saveMap()
+    return rtTaskId
+  }
+
+  // A dispatch that throws must not leave the node active with a task nobody runs:
+  // fold it into a failed report so the node shows up as blocked for a person.
+  async function failNode(nodeId, taskId, reason) {
+    try {
+      journal.commit((snapshot) => core.report(snapshot, {
+        nodeId,
+        taskId,
+        kind: 'failed',
+        evidence: { reason: String(reason).slice(0, 500) },
+        at: now(),
+      }))
+      notifyUser(`节点 ${nodeId} 没能派单：${String(reason).slice(0, 200)}`)
+    } catch (error) {
+      log(`marking ${taskId} failed after a dispatch error also failed: ${error?.message ?? error}`)
+    }
+  }
+
+  async function runEffects(events) {
+    const fx = core.effects(events)
+    for (const effect of fx.dispatch) {
+      try {
+        await dispatchTask(effect)
+      } catch (error) {
+        log(`dispatch of ${effect.taskId} failed: ${error?.message ?? error}`)
+        await failNode(effect.node, effect.taskId, error?.message ?? error)
+      }
+    }
+    for (const effect of fx.openGate) await openGate(effect)
+    for (const effect of fx.enqueue) log(`node ${effect.nodeId} waits for quota (${effect.reason})`)
+    for (const effect of fx.redeliver) {
+      for (const message of effect.messages ?? []) log(`task ${effect.taskId} still needs "${message.text}" after rebuild`)
+    }
+    for (const effect of fx.notify) notifyUser(effect.text)
+    sync()
+    await persist()
+  }
+
+  function commit(build) {
+    return journal.commit(build)
+  }
+
+  // One pass: verify signed bindings, activate everything that is ready, then run the
+  // effects the new events produce. Returns true when something changed, so the pump
+  // runs another pass.
+  async function step() {
+    let progress = false
+    const state = journal.state()
+    if (state.status !== 'running') return false
+    const reopened = core.verifyBindings(state)
+    if (reopened.length > 0) {
+      commit(() => reopened)
+      await runEffects(reopened)
+      progress = true
+    }
+    let guard = 0
+    while (guard++ < MAX_ACTIVATE_PER_STEP) {
+      const ready = core.ready(state)
+      if (ready.length === 0) break
+      let activated = false
+      for (const nodeId of ready) {
+        let produced
+        try {
+          produced = core.activate(state, nodeId)
+        } catch (error) {
+          log(`activating ${nodeId} failed: ${error?.message ?? error}`)
+          continue
+        }
+        if (produced.accepted === false) break
+        const written = commit(() => produced)
+        if (written.length === 0) continue
+        progress = true
+        activated = true
+        await runEffects(written)
+      }
+      if (!activated) break
+    }
+    return progress
+  }
+
+  const pump = createPump({
+    step,
+    onError: error => log(`pump failed: ${error?.stack ?? error}`),
+    now,
+    ...(setTimer === undefined ? {} : { setTimer }),
+    ...(clearTimer === undefined ? {} : { clearTimer }),
+  })
+
+  // DS Bot's task events are a wake source, not the driver: the pump decides what runs.
+  // A task event arrives asynchronously (DS Bot does not await its listeners). The
+  // adapter keeps those runs here so `pump()` waits for a report already in flight:
+  // otherwise a caller that pumps right after an event could see the state just before
+  // that event's report landed.
+  const pending = new Set()
+  const unsubscribe = typeof rt?.onTaskEvent === 'function'
+    ? rt.onTaskEvent((event) => {
+      const started = onTaskEvent(event)
+        .catch(error => log(`task event failed: ${error?.message ?? error}`))
+        .finally(() => pending.delete(started))
+      pending.add(started)
+    })
+    : undefined
+
+  const checkRunner = ({ cmd, cwd, timeoutMs }) => {
+    if (runCheck !== undefined) return runCheck({ cmd, cwd, timeoutMs })
+    if (typeof rt?.runCheck === 'function') return rt.runCheck({ cmd, cwd, timeoutMs })
+    return defaultRunCheck({ cmd, cwd, timeoutMs })
+  }
+
+  // DoD scripts. `{artifact}` runs once per output; one failing output fails the id,
+  // with the failing command's first stdout line as the reason.
+  function runMachineChecks(node) {
+    const state = journal.state()
+    const registry = state.pipeline?.dodRegistry ?? {}
+    const { dir, paths } = artifactListOf(node)
+    const checks = []
+    for (const id of node.dod?.machine ?? []) {
+      if (id.startsWith('file:')) continue
+      const entry = registry[id]
+      if (entry === undefined) continue
+      const targets = String(entry.cmd).includes('{artifact}') ? (paths.length > 0 ? paths : ['']) : [undefined]
+      let verdict = { exitCode: entry.expectExit, output: '' }
+      for (const path of targets) {
+        verdict = checkRunner({
+          cmd: fillCommand(entry.cmd, { artifact: path === undefined ? undefined : resolve(dir, path), dir, needs: [] }),
+          cwd: resolve(toolsRoot, '..'),
+          timeoutMs: entry.timeoutMs,
+        })
+        if (Number(verdict.exitCode) !== entry.expectExit) break
+      }
+      checks.push({ id, exitCode: verdict.exitCode, output: verdict.output, ...(verdict.missing === true ? { missing: true } : {}) })
+    }
+    return checks
+  }
+
+  function runForbidden(node) {
+    const state = journal.state()
+    const registry = state.pipeline?.forbiddenRegistry ?? {}
+    const needs = upstreamArtifacts(state, node).map(item => item.full)
+    const { dir } = artifactListOf(node)
+    const hits = []
+    for (const item of node.dod?.forbidden ?? []) {
+      const entry = registry[item.rule]
+      if (entry === undefined) continue
+      const verdict = checkRunner({
+        cmd: fillCommand(entry.cmd, { artifact: undefined, dir, needs }),
+        cwd: resolve(toolsRoot, '..'),
+        timeoutMs: entry.timeoutMs,
+      })
+      if (Number(verdict.exitCode) !== entry.expectExit) {
+        hits.push({ rule: item.rule, output: verdict.output ?? '', exitCode: verdict.exitCode })
+      }
+    }
+    return hits
+  }
+
+  // A changed hash is its own fact, whether or not the node is active: a signed gate
+  // that binds it must lose the signature and everything below it goes stale.
+  async function detectChanges(node) {
+    const state = journal.state()
+    const { dir, paths } = artifactListOf(node)
+    const events = []
+    for (const path of paths) {
+      const next = hashFile(join(dir, path))
+      const registered = state.artifacts[path]
+      if (next === undefined || registered === undefined || registered.sha256 === next) continue
+      events.push(...core.changeArtifact(state, { nodeId: node.id, path, sha256: next, at: now() }))
+    }
+    if (events.length === 0) return false
+    commit(() => events)
+    await runEffects(events)
+    return true
+  }
+
+  async function reportTask(mapping, event) {
+    const state = journal.state()
+    const node = nodeOf(mapping.nodeId)
+    if (node === undefined) return
+    const task = state.tasks[mapping.taskId]
+    if (task === undefined || !REPORTABLE_TASK.has(task.status)) return
+    // Hashing and DoD scripts are slow IO: they run before the commit so the one
+    // writer's critical section stays short and synchronous.
+    const { dir, paths } = artifactListOf(node)
+    const artifacts = []
+    const missing = []
+    for (const path of paths) {
+      const hash = hashFile(join(dir, path))
+      if (hash === undefined) missing.push(path)
+      else artifacts.push({ path, sha256: hash })
+    }
+    let review
+    if (node.kind === 'review') {
+      const path = join(dir, paths[0] ?? node.outputs[0])
+      if (existsSync(path)) {
+        const text = readFileSync(path, 'utf8')
+        review = readReview === undefined ? parseReviewYaml(text) : readReview({ path, text, node })
+      }
+    }
+    const checks = runMachineChecks(node)
+    const forbidden = runForbidden(node)
+    let produced
+    try {
+      produced = journal.commit((snapshot) => core.report(snapshot, {
+        nodeId: node.id,
+        taskId: mapping.taskId,
+        kind: 'ready',
+        evidence: {
+          task: mapping.rtTaskId,
+          summary: event.summary ?? null,
+          ...(missing.length > 0 ? { note: `missing outputs: ${missing.join(', ')}` } : {}),
+        },
+        artifacts,
+        checks,
+        forbidden,
+        ...(review === undefined ? {} : { review }),
+        at: now(),
+      }))
+    } catch (error) {
+      log(`report of ${mapping.taskId} failed: ${error?.code ?? ''} ${error?.message ?? error}`)
+      // The node stays active otherwise, waiting for a report that will never come.
+      // A failed report keeps the reason visible and lets a person decide.
+      try {
+        journal.commit((snapshot) => core.report(snapshot, {
+          nodeId: node.id,
+          taskId: mapping.taskId,
+          kind: 'failed',
+          evidence: { code: error?.code ?? 'ReportFailed', reason: String(error?.message ?? error).slice(0, 500) },
+          at: now(),
+        }))
+      } catch (fallback) {
+        log(`marking ${mapping.taskId} failed also failed: ${fallback?.message ?? fallback}`)
+      }
+      notifyUser(`节点 ${node.id} 未通过：${error?.code ?? 'ReportFailed'} ${String(error?.message ?? error).slice(0, 300)}`)
+      return
+    }
+    await runEffects(produced)
+  }
+
+  function mappingOf(event) {
+    const state = journal.state()
+    // A task event may already carry the engine task id (tests and the dispatch
+    // title do); in DSH it carries the host task id, which the map knows.
+    const direct = state.tasks?.[event.taskId]
+    if (direct !== undefined) {
+      return { taskId: direct.id, nodeId: direct.nodeId, rtTaskId: event.taskId, sessionId: event.sessionId, workDir: nodeDirOf(direct.nodeId) }
+    }
+    for (const [taskId, mapping] of dispatched) {
+      if (mapping.rtTaskId !== undefined && mapping.rtTaskId === event.taskId) return { taskId, ...mapping }
+    }
+    for (const [taskId, mapping] of dispatched) {
+      if (mapping.sessionId !== undefined && mapping.sessionId === event.sessionId) return { taskId, ...mapping }
+    }
+    const title = String(event.title ?? '')
+    const found = title.match(/^\[([^\]]+)\]/)
+    if (found !== null && dispatched.has(found[1])) return { taskId: found[1], ...dispatched.get(found[1]) }
+    return undefined
+  }
+
+  async function start(def = pipeline) {
+    const state = journal.state()
+    if (state.status === 'running' || state.status === 'paused') return { runId: state.runId, started: false, view: sync() }
+    const produced = commit(() => core.start(def, { now, id: runId, policyVersion: def?.policyVersion }))
+    await pump.pump()
+    return { runId: journal.state().runId, started: true, events: produced, view: sync() }
+  }
+
+  async function onTaskEvent(event = {}) {
+    const type = String(event.type ?? '')
+    if (!['task.completed', 'task.failed', 'task.interrupted', 'task.stopped'].includes(type)) return { handled: false }
+    const mapping = mappingOf(event)
+    if (mapping === undefined) return { handled: false }
+    const node = nodeOf(mapping.nodeId)
+    if (node === undefined) return { handled: false }
+    // Hash first: a passed node may still be re-reporting a changed artifact, and that
+    // must reopen a signed gate even though no node transition happens.
+    await detectChanges(node)
+    const state = journal.state()
+    const task = state.tasks[mapping.taskId]
+    let handled = false
+    if (task !== undefined && !DONE_TASK.has(task.status) && ACTIVE_TASK.has(task.status)) {
+      if (type === 'task.completed') {
+        await reportTask(mapping, event)
+      } else {
+        const kind = type === 'task.failed' ? 'failed' : 'blocked'
+        const produced = commit((snapshot) => core.report(snapshot, {
+          nodeId: mapping.nodeId,
+          taskId: mapping.taskId,
+          kind,
+          blockedReason: type === 'task.failed' ? 'failed' : 'blocked_external',
+          evidence: {
+            task: mapping.rtTaskId,
+            summary: event.summary ?? null,
+            error: event.error ?? null,
+            event: type,
+          },
+          at: now(),
+        }))
+        await runEffects(produced)
+      }
+      handled = true
+    }
+    await pump.pump()
+    return { handled, view: sync() }
+  }
+
+  // User decisions: the gate card signs or rejects, the run pauses or resumes. The
+  // gate binds the hashes the card shows; the core compares them with what it
+  // registered and refuses a stale signature. Signing itself does not pump — the
+  // caller wakes the run once, so a seam sees exactly the decision's events.
+  async function onGoalControl(input = {}) {
+    const state = journal.state()
+    const action = String(input.action ?? '')
+    if (action === 'pause' || action === 'resume') {
+      const produced = commit((snapshot) => (action === 'pause' ? core.pause(snapshot) : core.resume(snapshot)))
+      await runEffects(produced)
+      return { events: produced, view: sync() }
+    }
+    if (action === 'stop') {
+      const produced = commit((snapshot) => core.failRun(snapshot, { reason: input.reason ?? 'stopped by the user', at: now() }))
+      await runEffects(produced)
+      return { events: produced, view: sync() }
+    }
+    const gateId = String(input.gateId ?? input.nodeId ?? '')
+    if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject'].includes(action)) {
+      throw Object.assign(new Error(`Unknown engine action "${action}".`), { code: 'bot/invalid' })
+    }
+    const reject = action === 'reject' || action === 'gate-reject'
+    let produced
+    if (reject) {
+      produced = commit((snapshot) => core.sign(snapshot, {
+        gateId,
+        decision: 'reject',
+        target: input.target ?? input.rejectTarget,
+        reasonCode: input.reasonCode ?? input.reason?.code,
+        note: input.note ?? input.reason?.note,
+        by: 'human',
+        at: now(),
+      }))
+    } else {
+      const gate = state.gates[gateId]
+      if (gate === undefined) throw Object.assign(new Error(`Unknown gate "${gateId}".`), { code: 'bot/invalid' })
+      // The card's bound set is what the user saw; the core still compares it with
+      // the registered hashes, so a stale card cannot sign a changed file.
+      const bound = Array.isArray(input.bound) && input.bound.length > 0
+        ? input.bound.map(item => ({ path: String(item.path), sha256: String(item.sha256 ?? '') }))
+        : gate.binds.map(path => ({ path, sha256: hashFile(physicalOf(state, path)) ?? null }))
+      produced = commit((snapshot) => core.sign(snapshot, {
+        gateId,
+        decision: 'approve',
+        bound,
+        note: input.note,
+        by: 'human',
+        at: now(),
+      }))
+      gateReminders.delete(gateId)
+    }
+    await runEffects(produced)
+    return { events: produced, view: sync() }
+  }
+
+  // Restart recovery: a dispatched task whose Session is gone is marked lost, and the
+  // pump rebuilds its inbox before dispatching anything new.
+  async function recover() {
+    const state = journal.state()
+    for (const [taskId, mapping] of dispatched) {
+      const task = state.tasks[taskId]
+      if (task === undefined || !ACTIVE_TASK.has(task.status)) continue
+      const alive = typeof rt?.taskById === 'function' ? rt.taskById(mapping.rtTaskId) : undefined
+      if (alive !== undefined) continue
+      commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason: 'session lost', at: now() }])
+    }
+    await pump.pump()
+    return sync()
+  }
+
+  // Drop a task whose agent reported it cannot continue, without waiting for DS Bot.
+  async function taskLost(rtTaskId, reason = 'session lost') {
+    for (const [taskId, mapping] of dispatched) {
+      if (mapping.rtTaskId !== rtTaskId) continue
+      commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason, at: now() }])
+      await pump.pump()
+      return true
+    }
+    return false
+  }
+
+  const adapter = {
+    dir: runDir,
+    pump: async () => {
+      while (pending.size > 0) await Promise.all([...pending])
+      return pump.pump()
+    },
+    start,
+    onTaskEvent,
+    onGoalControl,
+    recover,
+    taskLost,
+    view: () => sync(),
+    journal,
+    dispose: () => {
+      pump.dispose()
+      unsubscribe?.()
+      if (rt?.engines instanceof Map && room?.id !== undefined && rt.engines.get(room.id) === adapter) rt.engines.delete(room.id)
+    },
+    _internal: { step, hashPath, parseReviewYaml },
+  }
+  if (rt?.engines instanceof Map && room?.id !== undefined) rt.engines.set(room.id, adapter)
+  return adapter
+}

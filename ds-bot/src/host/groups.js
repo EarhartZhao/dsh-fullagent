@@ -2398,6 +2398,9 @@ export function install(rt) {
   }
   rt.stopRoomWork = stopRoomWork
   Object.assign(rt, {
+    // The engine dispatches a task into a member's group Session; creating it here
+    // keeps the room, the work directory and the member's own model in one place.
+    groupSessionFor,
     workingInRoom: workingIn,
     roomBatchPending: roomId => Object.values(batches()).some(batch => batch.roomId === roomId && batch.pending.length > 0),
     reconcileStoppedRoomTask: async (roomId, botId) => {

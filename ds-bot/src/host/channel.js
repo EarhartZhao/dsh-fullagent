@@ -26,6 +26,8 @@ const LANGUAGES = {
   de: 'German (Deutsch)',
 }
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
+// The goal panel's buttons that the engine answers when a room is engine-driven.
+const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'pause', 'resume', 'stop'])
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 // Programming and file system errors are DS Bot's own faults, logged with their stack;
@@ -544,8 +546,42 @@ export function install(rt) {
         }
         case 'goal-control': {
           await rt.load()
-          const result = await rt.goalControl(String(body.roomId ?? ''), body)
+          const roomId = String(body.roomId ?? '')
+          const action = String(body.action ?? '')
+          const engine = rt.engineOf?.(roomId)
+          if (engine !== undefined && ENGINE_CONTROL_ACTIONS.has(action)) {
+            try {
+              // The adapter records the decision; the pump then advances the run. A
+              // sign with a stale card is refused by the core, not silently applied.
+              await engine.onGoalControl({ ...body, action })
+              await engine.pump()
+              await rt.save()
+              return ok(view())
+            } catch (error) {
+              return fail(error.message ?? String(error), errorCode(error))
+            }
+          }
+          const result = await rt.goalControl(roomId, body)
           return result.error !== undefined ? fail(result.error, result.code ?? 'bot/refused') : ok(view())
+        }
+        // Starts a run in this room from a pipeline definition the caller already
+        // parsed (YAML stays outside the plugin). The room's goal view takes over.
+        case 'engine-start': {
+          await rt.load()
+          const roomId = String(body.roomId ?? '')
+          try {
+            const engine = rt.openEngine?.(roomId, {
+              ...(body.dir === undefined ? {} : { dir: String(body.dir) }),
+              ...(body.root === undefined ? {} : { root: String(body.root) }),
+              ...(body.toolsDir === undefined ? {} : { toolsDir: String(body.toolsDir) }),
+            })
+            if (engine === undefined) return fail('The engine is not available', 'bot/refused')
+            await engine.start(body.pipeline)
+            await rt.save()
+            return ok(view())
+          } catch (error) {
+            return fail(error.message ?? String(error), errorCode(error))
+          }
         }
         // The task board's two panel actions. A note the user adds is kept on the task
         // and posted into the group as the user's own message that calls its owner, so
