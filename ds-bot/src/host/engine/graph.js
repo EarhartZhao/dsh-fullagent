@@ -166,7 +166,11 @@ export function parse(def) {
       // file:<path> is the built-in "this artifact exists" check; everything else is a
       // registered command. A bare name with no implementation is a definition error.
       if (check.startsWith('file:')) {
-        if (check.slice(5).trim() === '') fail('IllegalGraph', `Node "${id}" has an empty file: DoD.`, { node: id })
+        const path = check.slice(5).trim()
+        if (path === '') fail('IllegalGraph', `Node "${id}" has an empty file: DoD.`, { node: id })
+        if (!cleanNames(raw.outputs, 'outputs').includes(path)) {
+          fail('IllegalGraph', `Node "${id}" checks file:${path}, which is not in its outputs.`, { node: id, path })
+        }
         continue
       }
       if (dodRegistry[check] === undefined) {

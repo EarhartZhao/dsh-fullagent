@@ -496,18 +496,17 @@ function normalizeArtifacts(artifacts) {
   return Object.entries(artifacts).map(([path, sha256]) => (sha256 !== null && typeof sha256 === 'object' ? { path, ...sha256 } : { path, sha256 }))
 }
 
-function checkMachine(state, node, checks, artifacts = []) {
+function checkMachine(state, node, checks) {
   const registry = state.pipeline?.dodRegistry ?? {}
   const byId = new Map((checks ?? []).map(item => [String(item.id), item]))
-  const present = new Set([...artifacts.map(item => item.path), ...Object.keys(state.artifacts)])
   const missing = []
   const failed = []
   const absent = []
   for (const id of node.dod?.machine ?? []) {
-    if (id.startsWith('file:')) {
-      if (!present.has(id.slice(5))) missing.push(id)
-      continue
-    }
+    // Artifact existence is a closure question, not a command result: `parse` already
+    // requires every file: path to be in outputs, so a missing file must surface as
+    // ArtifactClosureBroken together with an extra one, not as DoDNotMet.
+    if (id.startsWith('file:')) continue
     const item = byId.get(id)
     if (item === undefined) {
       missing.push(id)
@@ -641,7 +640,7 @@ export function report(state, input = {}) {
   const checks = normalizeChecks(input.checks ?? input.machine ?? input.dod?.machine)
   const forbidden = normalizeForbidden(input.forbidden ?? input.forbiddenHits ?? input.dod?.forbidden)
   const rawArtifacts = normalizeArtifacts(input.artifacts)
-  checkMachine(state, node, checks, rawArtifacts)
+  checkMachine(state, node, checks)
   checkForbidden(state, node, forbidden)
   const artifacts = checkClosure(state, node, rawArtifacts)
   let review
