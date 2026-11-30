@@ -196,7 +196,9 @@ export function parse(def) {
       outputs: cleanNames(raw.outputs, 'outputs'),
       dod: { machine, forbidden },
       checklist,
-      ...(kind === 'review' ? { checklistFrom: text(raw.checklistFrom ?? 'pipeline') } : {}),
+      ...(kind === 'review'
+        ? { checklistFrom: text(raw.checklistFrom ?? 'pipeline'), reviewOf: text(raw.reviewOf ?? needs[0] ?? '') }
+        : {}),
       ...(kind === 'gate'
         ? {
             approver: text(raw.approver ?? 'human'),
@@ -224,6 +226,19 @@ export function parse(def) {
 
   const byId = new Map(nodes.map(node => [node.id, node]))
   for (const node of nodes) {
+    // §7.4 ③: a review is only worth something when the reviewer is not the author.
+    if (node.kind === 'review') {
+      if (node.reviewOf === '') fail('IllegalGraph', `Review "${node.id}" needs a reviewOf target.`, { node: node.id })
+      const target = byId.get(node.reviewOf)
+      if (target === undefined) fail('IllegalGraph', `Review "${node.id}" reviews unknown node "${node.reviewOf}".`, { node: node.id, reviewOf: node.reviewOf })
+      if (!node.needs.includes(node.reviewOf)) {
+        fail('IllegalGraph', `Review "${node.id}" reviews "${node.reviewOf}", which is not one of its needs.`, { node: node.id, reviewOf: node.reviewOf })
+      }
+      if (target.kind === 'gate') fail('IllegalGraph', `Review "${node.id}" cannot review a gate.`, { node: node.id, reviewOf: node.reviewOf })
+      if (target.owner === node.owner) {
+        fail('IllegalGraph', `Review "${node.id}" must not be written by its own author "${node.owner}".`, { node: node.id, owner: node.owner })
+      }
+    }
     for (const need of node.needs) {
       if (!byId.has(need)) fail('IllegalGraph', `Node "${node.id}" needs "${need}", which is not in the pipeline.`, { node: node.id, need })
     }
@@ -237,14 +252,6 @@ export function parse(def) {
         if (!byId.has(target)) fail('IllegalGraph', `Gate "${node.id}" rejects "${target}", which is not in the pipeline.`, { node: node.id, target })
         if (!ancestorsOf(nodes, node.id).has(target)) {
           fail('IllegalGraph', `Gate "${node.id}" rejects "${target}", which is not upstream of it.`, { node: node.id, target })
-        }
-      }
-    }
-    if (node.kind === 'review') {
-      for (const need of node.needs) {
-        const upstream = byId.get(need)
-        if (upstream !== undefined && upstream.owner === node.owner) {
-          fail('IllegalGraph', `Review "${node.id}" cannot review "${need}" by its own owner ("${node.owner}").`, { node: node.id, need })
         }
       }
     }

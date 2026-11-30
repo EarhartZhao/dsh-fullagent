@@ -418,6 +418,16 @@ export function start(def, options = {}) {
   return result([entry], { runId, pipeline })
 }
 
+// A retried report must be safe end to end, not only at the journal's append path:
+// every event of one report shares the caller's id as "<id>:<n>", so a replay of the
+// whole batch is a duplicate batch and writes nothing.
+function tagEvents(events, id) {
+  if (id === undefined || id === null || String(id).trim() === '') return events
+  const base = String(id)
+  events.forEach((entry, index) => { if (entry.id === undefined) entry.id = `${base}:${index}` })
+  return events
+}
+
 const openAttentionOn = (state, nodeId) => Object.values(state.attention).some(item => item.nodeId === nodeId && item.answered === null)
 
 export function ready(state) {
@@ -607,7 +617,7 @@ export function report(state, input = {}) {
   if (node.kind === 'gate') {
     // A machine report on a gate is refused and audited; it never changes the status.
     const make = nextEvent(state)
-    return result([make(EVENT.NODE_REJECTED, { nodeId, taskId: input.taskId ?? null, attempted: 'task.reported', reason: 'gate-requires-human', code: 'GateNotSignable', at: now(input) })],
+    return result(tagEvents([make(EVENT.NODE_REJECTED, { nodeId, taskId: input.taskId ?? null, attempted: 'task.reported', reason: 'gate-requires-human', code: 'GateNotSignable', at: now(input) })], input.id),
       { accepted: false, code: 'GateNotSignable' })
   }
   if (node.status !== 'active') fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; report needs it to be active.`, { nodeId, status: node.status })
@@ -620,7 +630,7 @@ export function report(state, input = {}) {
       make(EVENT.TASK_REPORTED, { taskId, nodeId, reportKind: 'attention', evidence: input.evidence ?? null, attention: { ...attention, id: attentionId }, at: now(input) }),
       make(EVENT.ATTENTION_RAISED, { attentionId, taskId, nodeId, question: String(attention.question ?? ''), options: attention.options ?? [], reason: attention.reason ?? 'question', at: now(input) }),
     ]
-    return result(events, { accepted: true, attentionId })
+    return result(tagEvents(events, input.id), { accepted: true, attentionId })
   }
   if (kind === 'blocked' || kind === 'failed' || kind === 'handback') {
     const reason = kind === 'blocked'
@@ -634,7 +644,7 @@ export function report(state, input = {}) {
         blockedReason: reason, release: true, at: now(input),
       }),
     ]
-    return result(events, { accepted: true, blockedReason: reason })
+    return result(tagEvents(events, input.id), { accepted: true, blockedReason: reason })
   }
 
   const checks = normalizeChecks(input.checks ?? input.machine ?? input.dod?.machine)
@@ -685,7 +695,7 @@ export function report(state, input = {}) {
         at: now(input),
       }))
     }
-    return result(events, { accepted: true, changesRequested: true, escalated: attempt >= 2 })
+    return result(tagEvents(events, input.id), { accepted: true, changesRequested: true, escalated: attempt >= 2 })
   }
 
   events.push(make(EVENT.NODE_COMPLETED, {
@@ -694,7 +704,7 @@ export function report(state, input = {}) {
     artifacts: [...artifacts].map(([path, sha256]) => ({ path, sha256 })),
     at: now(input),
   }))
-  return result(events, { accepted: true, nodeId, taskId })
+  return result(tagEvents(events, input.id), { accepted: true, nodeId, taskId })
 }
 
 export function rebuild(state, input = {}) {
