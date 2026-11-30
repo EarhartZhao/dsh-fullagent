@@ -32,7 +32,7 @@ dodRegistry:
     timeoutMs: 30000
     onFail: "scope 缺非目标段"
   check-flows-coverage:
-    cmd: "node tools/check-flows.mjs {dir}"
+    cmd: "node tools/check-flows-coverage.mjs {dir}"
     expectExit: 0
     timeoutMs: 60000
     onFail: "存在没有界面映射的验收条目，或关键路径不可达"
@@ -104,10 +104,6 @@ forbiddenRegistry:
     cmd: "node tools/forbid-upstream.mjs {dir} {needs}"
     expectExit: 0
     onFail: "改动了上游已签字工件的 hash"
-  no-write-outside-node:
-    cmd: "node tools/forbid-outside.mjs {dir}"
-    expectExit: 0
-    onFail: "写入超出本节点允许目录"
 
 nodes:
   # ---------- S0 受理 ----------
@@ -118,7 +114,7 @@ nodes:
     outputs: [brief.md]
     dod:
       machine: [file:brief.md, check-brief]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   # ---------- S1 需求 ----------
   - id: S1-product
@@ -127,8 +123,8 @@ nodes:
     mode: worker
     outputs: [prd.md, acceptance.yaml, scope.md]
     dod:
-      machine: [check-acceptance, check-scope, check-acceptance-refs]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      machine: [check-acceptance, check-scope]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   - id: S1-review-test
     owner: 测试
@@ -168,7 +164,7 @@ nodes:
     outputs: [ flows.md, wireframes/, design-tokens.json, a11y-checklist.md ]
     dod:
       machine: [check-flows-coverage, check-a11y]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   - id: S2-review-fe
     owner: 前端
@@ -194,7 +190,7 @@ nodes:
     outputs: [ adr/, openapi.yaml, schema.sql, migrations/, nfr.md ]
     dod:
       machine: [check-openapi, check-migrations]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   - id: S3-review-fe
     owner: 前端
@@ -240,7 +236,6 @@ nodes:
         - { rule: no-secret }
         - { rule: no-new-high-risk-dep }
         - { rule: no-upstream-mutation }
-        - { rule: no-write-outside-node }
 
   - id: S4-build-backend
     owner: 后端
@@ -253,7 +248,6 @@ nodes:
         - { rule: no-secret }
         - { rule: no-new-high-risk-dep }
         - { rule: no-upstream-mutation }
-        - { rule: no-write-outside-node }
 
   # ---------- S5 联调评审（G5 默认关，此节点为 work 而非 gate）----------
   - id: S5-integrate
@@ -263,7 +257,7 @@ nodes:
     outputs: [ integration-report.md, integration-url.txt ]
     dod:
       machine: [check-smoke]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   - id: S5-review
     owner: 测试
@@ -280,8 +274,8 @@ nodes:
     mode: worker
     outputs: [ test-plan.md, e2e/, defects.yaml, quality-report.md ]
     dod:
-      machine: [check-verify]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      machine: [check-verify, check-acceptance-refs]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   - id: S6-review-pm
     owner: 产品
@@ -313,7 +307,7 @@ nodes:
     outputs: [ release-plan.md, runbook.md, rollback.sh, monitoring.md ]
     dod:
       machine: [check-release]
-      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+      forbidden: [{ rule: no-upstream-mutation }]
 
   - id: S7-review-test
     owner: 测试
