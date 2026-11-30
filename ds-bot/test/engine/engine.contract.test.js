@@ -252,10 +252,20 @@ test('[⑭] gate 机器上报被拒并留 node.rejected 审计', async (t) => {
   const w = await started(t, [work('A', 'frontend'), gate('G1', ['A'])])
   prepare(w, 'A')
   activate(w, 'G1')
-  ready(w, 'G1')
+  const first = w.attempt(() => report(w, 'G1', { id: 'g-retry' }))
   const rejected = w.known().filter(entry => entry.kind === 'node.rejected')
   assert.equal(rejected.length, 1, '每次越权尝试都要留痕')
   assert.match(JSON.stringify(rejected[0]), /gate-requires-human|GateNotSignable/)
+  assert.match(String(first.events[0]?.id ?? ''), /^g-retry:/, '带 id 的 report 必须给每个事件打上 id')
+
+  // 端到端重投：同一个 report id 再交一次，整批判重，一条不写、seq 不动。
+  const seq = w.snapshot().seq
+  const count = w.known().length
+  const retry = w.attempt(() => report(w, 'G1', { id: 'g-retry' }))
+  assert.equal(retry.events.length, 0, '整批判重时不应有任何事件返回')
+  assert.equal(w.snapshot().seq, seq, '重投同一 id 的 report 不得再分配 seq')
+  assert.equal(w.known().length, count, '重投同一 id 的 report 不得再落事件')
+  assert.equal(w.known().filter(entry => entry.kind === 'node.rejected').length, 1)
   assert.equal(w.known().filter(entry => entry.kind === 'task.reported' && entry.nodeId === 'G1').length, 0)
 })
 

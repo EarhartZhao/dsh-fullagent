@@ -19,7 +19,7 @@ node test/engine/coverage.mjs --check  # 编号缺失/重复即退出 1
 | 拒绝 | 两种都在：非法调用 `throw EngineError`（读 `.code`）；gate 机器上报和 peer 预算/环返回 `[node.rejected]` / `[peer.rejected]`（读 `reason`）。`harness.attempt()` 把两者归一成 `{error:{code,reason}}` |
 | 启动 | `start` 只出 `run.started`；根节点由 `ready(state)` 取、`activate(state,id)` 起。测试的 `started()` 模拟适配器完成这一步 |
 | task id | `节点id#尝试次`（如 `A#1`），由 `activate` 生成；测试用 `w.taskIdOf(nodeId)`，不手写 |
-| report | `{nodeId, taskId?, kind, evidence, artifacts, checks, forbidden, review, attention}`；一次覆盖 DoD、闭合、review |
+| report | `{nodeId, taskId?, kind, evidence, artifacts, checks, forbidden, review, attention, id?}`；一次覆盖 DoD、闭合、review。带 `id` 时每个事件打 `<id>:<n>`，整批重投一条不写 |
 | 事件名 | 测试从 `events.EVENT` 取常量，不手写字符串 |
 
 `harness.js` 是唯一的适配层：import 路径、journal 调用、`nodes/tasks/gates/pairs/escalations` 字段都只在那里出现。改字段只改这一处。
@@ -29,14 +29,17 @@ node test/engine/coverage.mjs --check  # 编号缺失/重复即退出 1
 1. **② 把 `quota.globalRunning` 抬到 20。** 默认全局门是 8，20 个 Task 同时起本来就会被门挡住——那是 ③ 要验的调度行为，不是 ② 要验的丢更新。② 验的是单写者在 20 个并发提交下一条不丢，所以在 fixture 里显式抬高，测试标题里写清。
 2. **gate 的 report 不带 taskId。** gate 没有 task；`harness.report()` 对 gate 自动省略，避免测试替实现造一个假任务。
 
-## 三、我在实现里补的一行契约（需要开发确认）
+## 三、review 独立性（已由开发定稿）
 
-`graph.js` 原来没有校验 review 的独立性，`reviewOf` 也不落进节点。按 §7.4 ③ 补了：
+我先按 §7.4 ③ 在 `graph.js` 补了校验，开发 review 后收窄到 `reviewOf` 并提交 `3a4dae6`：
 
-- 节点解析时保留 `reviewOf`（缺省取第一个 `needs`）；
-- parse 阶段校验：`reviewOf` 指向存在的节点，且 **reviewer.owner ≠ 被审节点.owner**；自审报 `IllegalGraph`。
+- `reviewOf` 缺失、指向不存在节点、不在 `needs` 里、指向 gate、或 `reviewer.owner == 被审.owner` → `IllegalGraph`；
+- 多 need 的 review 只审一个目标时不被误伤；
+- `㉑` 的自审断言原样通过。
 
-`㉑` 依赖这条。若你认为独立性应该放到运行时（比如允许同角色不同人），告诉我，我把校验位置和测试一起改。
+## 三之二、report 的 id 与重试
+
+`report(..., {id})` 会给整批事件打 `<id>:<n>`；同一 id 的 report 再交一次，journal 全批判重，seq 与事件数都不变。`⑭` 用 gate 上的越权上报测了这条端到端重试；`②` 仍覆盖 `append`/`commit` 两层的去重。
 
 ## 四、反向自检（已做，按变异法）
 
