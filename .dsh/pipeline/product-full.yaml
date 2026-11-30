@@ -1,0 +1,373 @@
+# product-full: 产品全流程工作流定义
+# 依据 TECHNICAL-DESIGN.md v1.1 §7 的形态；四个硬门禁 G1 / G2G3 / G6 / G7，G5 默认关（见文件末）。
+# 约定：
+#   1. review 节点的产物是结构化 YAML，不是 md——否则「清单闭合/证据必填」两条校验只剩「文件存在」。
+#   2. 每个 work 节点都带 no-upstream-mutation：禁止改上游已签字的工件，否则 hash 必然失效。
+#   3. tools/*.mjs 是 M1 的交付物；缺失时引擎报 DoDUnregistered，不许静默跳过。
+pipeline: product-full
+version: 1
+policyVersion: 1
+quota: { tasksPerAgent: 20, workersPerTask: 4, depth: 3 }
+gates: [G1, G2G3, G6, G7]
+
+dodRegistry:
+  check-brief:
+    cmd: "node tools/check-brief.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 30000
+    onFail: "brief 缺目标一句话/成功指标/非目标之一"
+  check-acceptance:
+    cmd: "node tools/check-acceptance.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 60000
+    onFail: "验收条目缺失、id 重复或 给定/当/则 三段不全"
+  check-acceptance-refs:
+    cmd: "node tools/check-acceptance-refs.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 60000
+    onFail: "存在没有任何测试节点引用的验收条目"
+  check-scope:
+    cmd: "node tools/check-scope.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 30000
+    onFail: "scope 缺非目标段"
+  check-flows-coverage:
+    cmd: "node tools/check-flows.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 60000
+    onFail: "存在没有界面映射的验收条目，或关键路径不可达"
+  check-a11y:
+    cmd: "node tools/check-a11y.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 30000
+    onFail: "a11y 清单有未填项或对比度不达标"
+  check-openapi:
+    cmd: "node tools/check-openapi.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 120000
+    onFail: "OpenAPI 校验失败、错误码不全或未标 BREAKING"
+  check-migrations:
+    cmd: "node tools/check-migrations.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 300000
+    onFail: "迁移无法 apply 到空库，或 down 不可回滚"
+  check-ci:
+    cmd: "node tools/check-ci.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 600000
+    onFail: "lint/typecheck/单测/契约测试有失败"
+  check-pr-size:
+    cmd: "node tools/check-pr-size.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 30000
+    onFail: "改动规模超过可评审阈值"
+  check-smoke:
+    cmd: "node tools/check-smoke.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 600000
+    onFail: "集成环境冒烟失败"
+  check-verify:
+    cmd: "node tools/check-verify.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 900000
+    onFail: "阻断/严重缺陷不为 0，或 E2E 主路径、覆盖率、性能基线未达标"
+  check-release:
+    cmd: "node tools/check-release.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 60000
+    onFail: "回滚演练无留痕、监控项缺失或 kill switch 不存在"
+  check-release-report:
+    cmd: "node tools/check-release-report.mjs {dir}"
+    expectExit: 0
+    timeoutMs: 30000
+    onFail: "观察窗指标超阈值，或 changelog 缺版本段"
+  check-retro:
+    cmd: "node tools/check-retro.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 30000
+    onFail: "retro 缺「假设错了什么」段"
+
+forbiddenRegistry:
+  no-secret:
+    cmd: "node tools/forbid-secret.mjs {dir}"
+    expectExit: 0
+    onFail: "diff 中检出疑似密钥"
+  no-new-high-risk-dep:
+    cmd: "node tools/forbid-dep.mjs {dir}"
+    expectExit: 0
+    onFail: "新增高危依赖"
+  no-lockfile-change:
+    cmd: "node tools/forbid-lockfile.mjs {dir}"
+    expectExit: 0
+    onFail: "未经批准的 lockfile 改动"
+  no-upstream-mutation:
+    cmd: "node tools/forbid-upstream.mjs {dir} {needs}"
+    expectExit: 0
+    onFail: "改动了上游已签字工件的 hash"
+  no-write-outside-node:
+    cmd: "node tools/forbid-outside.mjs {dir}"
+    expectExit: 0
+    onFail: "写入超出本节点允许目录"
+
+nodes:
+  # ---------- S0 受理 ----------
+  - id: S0-intake
+    owner: 产品
+    needs: []
+    mode: worker
+    outputs: [brief.md]
+    dod:
+      machine: [file:brief.md, check-brief]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  # ---------- S1 需求 ----------
+  - id: S1-product
+    owner: 产品
+    needs: [S0-intake]
+    mode: worker
+    outputs: [prd.md, acceptance.yaml, scope.md]
+    dod:
+      machine: [check-acceptance, check-scope, check-acceptance-refs]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  - id: S1-review-test
+    owner: 测试
+    needs: [S1-product]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [acceptance-parseable, acceptance-testable, edge-states-covered]
+    outputs: [reviews/S1-review-test.yaml]
+
+  - id: S1-review-ux
+    owner: UI/UX
+    needs: [S1-product]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [flow-covers-acceptance, flow-no-dead-end, non-goal-respected]
+    outputs: [reviews/S1-review-ux.yaml]
+
+  - id: G1
+    kind: gate
+    needs: [S1-product, S1-review-test, S1-review-ux]
+    approver: human
+    binds: [prd.md, acceptance.yaml, scope.md]
+    rejectTargets: [S0-intake, S1-product]
+    ask:
+      - q: 范围对不对
+        ifRejected: "不签 = 需求范围重写，S2 之后全部作废；已花的评审时间沉没"
+      - q: 验收覆盖够不够
+        ifRejected: "不签 = 验收标准补完再签，S2 设计不得启动，整体延误约一个节点时长"
+      - q: 明确不做什么
+        ifRejected: "不签 = 边界不清，后续每条需求变更都要重新开会，成本按次累积"
+
+  # ---------- S2 设计 ----------
+  - id: S2-ux
+    owner: UI/UX
+    needs: [G1]
+    mode: worker
+    outputs: [ flows.md, wireframes/, design-tokens.json, a11y-checklist.md ]
+    dod:
+      machine: [check-flows-coverage, check-a11y]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  - id: S2-review-fe
+    owner: 前端
+    needs: [S2-ux]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [component-exists, state-implementable, token-mapped]
+    outputs: [reviews/S2-review-fe.yaml]
+
+  - id: S2-review-pm
+    owner: 产品
+    needs: [S2-ux]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [every-acceptance-has-screen, no-scope-creep, non-goal-respected]
+    outputs: [reviews/S2-review-pm.yaml]
+
+  # ---------- S3 契约（与设计合并为一次 G2G3 评审）----------
+  - id: S3-arch
+    owner: 后端
+    needs: [S2-ux, S2-review-fe, S2-review-pm]
+    mode: worker
+    outputs: [ adr/, openapi.yaml, schema.sql, migrations/, nfr.md ]
+    dod:
+      machine: [check-openapi, check-migrations]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  - id: S3-review-fe
+    owner: 前端
+    needs: [S3-arch]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [contract-mockable, error-codes-complete, breaking-marked]
+    outputs: [reviews/S3-review-fe.yaml]
+
+  - id: S3-review-ops
+    owner: 运维
+    needs: [S3-arch]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [env-vars-listed, migration-reversible, deployable-deps]
+    outputs: [reviews/S3-review-ops.yaml]
+
+  - id: G2G3
+    kind: gate
+    needs: [S2-review-fe, S2-review-pm, S3-arch, S3-review-fe, S3-review-ops]
+    approver: human
+    binds: [flows.md, design-tokens.json, openapi.yaml, schema.sql, nfr.md]
+    rejectTargets: [S1-product, S2-ux, S3-arch]
+    ask:
+      - q: 数据模型对不对
+        ifRejected: "不签 = 契约重写，S4 前端后端两个 worktree 全部作废"
+      - q: 破坏性变更接不接受
+        ifRejected: "不签 = 修改 Breaking 设计后重签，S4 不得启动"
+      - q: 依赖与成本
+        ifRejected: "不签 = 换方案重做架构，已写迁移脚本废弃，延误约两个节点时长"
+      - q: 上线风险
+        ifRejected: "不签 = 补 NFR 与回滚设计，发布窗口顺延"
+
+  # ---------- S4 实现（前后端并行）----------
+  - id: S4-build-frontend
+    owner: 前端
+    needs: [G2G3]
+    mode: worker
+    outputs: [ frontend/, build-report-frontend.md ]
+    dod:
+      machine: [check-ci, check-pr-size]
+      forbidden:
+        - { rule: no-secret }
+        - { rule: no-new-high-risk-dep }
+        - { rule: no-upstream-mutation }
+        - { rule: no-write-outside-node }
+
+  - id: S4-build-backend
+    owner: 后端
+    needs: [G2G3]
+    mode: worker
+    outputs: [ backend/, build-report-backend.md ]
+    dod:
+      machine: [check-ci, check-pr-size]
+      forbidden:
+        - { rule: no-secret }
+        - { rule: no-new-high-risk-dep }
+        - { rule: no-upstream-mutation }
+        - { rule: no-write-outside-node }
+
+  # ---------- S5 联调评审（G5 默认关，此节点为 work 而非 gate）----------
+  - id: S5-integrate
+    owner: 前端
+    needs: [S4-build-frontend, S4-build-backend]
+    mode: worker
+    outputs: [ integration-report.md, integration-url.txt ]
+    dod:
+      machine: [check-smoke]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  - id: S5-review
+    owner: 测试
+    needs: [S5-integrate]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [diff-scope-matches-report, no-debug-leftover, test-accompanies-change]
+    outputs: [reviews/S5-review.yaml]
+
+  # ---------- S6 验证 ----------
+  - id: S6-verify
+    owner: 测试
+    needs: [S5-integrate, S5-review]
+    mode: worker
+    outputs: [ test-plan.md, e2e/, defects.yaml, quality-report.md ]
+    dod:
+      machine: [check-verify]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  - id: S6-review-pm
+    owner: 产品
+    needs: [S6-verify]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [acceptance-pass-evidence, defect-severity-honest, telemetry-covered]
+    outputs: [reviews/S6-review-pm.yaml]
+
+  - id: G6
+    kind: gate
+    needs: [S6-verify, S6-review-pm]
+    approver: human
+    binds: [quality-report.md, defects.yaml, acceptance.yaml]
+    rejectTargets: [S2-ux, S4-build-frontend, S4-build-backend, S6-verify]
+    ask:
+      - q: 剩余缺陷能不能接受
+        ifRejected: "不签 = 缺陷修完重测，发布顺延；已过的 S7 方案作废"
+      - q: 覆盖可不可信（抽 2 条自己点）
+        ifRejected: "不签 = 补测试用例再验，质量结论不成立"
+      - q: 验收是否逐条兑现
+        ifRejected: "不签 = 退回需求或实现，视缺陷归属决定回 S1 还是 S4"
+
+  # ---------- S7 发布 ----------
+  - id: S7-release
+    owner: 运维
+    needs: [G6]
+    mode: worker
+    outputs: [ release-plan.md, runbook.md, rollback.sh, monitoring.md ]
+    dod:
+      machine: [check-release]
+      forbidden: [{ rule: no-upstream-mutation }, { rule: no-write-outside-node }]
+
+  - id: S7-review-test
+    owner: 测试
+    needs: [S7-release]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [regression-passed, known-issues-listed, watch-window-defined]
+    outputs: [reviews/S7-review-test.yaml]
+
+  - id: S7-review-backend
+    owner: 后端
+    needs: [S7-release]
+    kind: review
+    checklistFrom: pipeline
+    checklist: [migration-down-verified, flag-default-safe, backfill-plan]
+    outputs: [reviews/S7-review-backend.yaml]
+
+  - id: G7
+    kind: gate
+    needs: [S7-release, S7-review-test, S7-review-backend]
+    approver: human
+    binds: [release-plan.md, rollback.sh, monitoring.md]
+    rejectTargets: [S4-build-backend, S6-verify, S7-release]
+    ask:
+      - q: 发布窗口
+        ifRejected: "不签 = 顺延到下一窗口，影响已承诺的交付时间"
+      - q: 灰度比例
+        ifRejected: "不签 = 改小灰度重签，观察期拉长"
+      - q: 能不能 5 分钟回滚
+        ifRejected: "不签 = 回滚方案重做并演练，上线阻塞"
+
+  # ---------- S8 观察 / S9 复盘 ----------
+  - id: S8-operate
+    owner: 运维
+    needs: [G7]
+    mode: worker
+    outputs: [ release-report.md, changelog.md ]
+    dod:
+      machine: [check-release-report]
+      forbidden: [{ rule: no-upstream-mutation }]
+
+  - id: S9-retro
+    owner: Conductor
+    needs: [S8-operate]
+    mode: worker
+    outputs: [ retro.md ]
+    dod:
+      machine: [check-retro]
+      forbidden: []
+
+# ---------- G5（合并前门禁）：默认关 ----------
+# 判据不满足：回滚一次 merge 便宜，不构成「不可逆」。代码质量由 S5-review + check-ci 兜住。
+# 开启方式（改三处，不要只取消注释）：
+#   1. 把 nodes 里的 S5-review 改成 kind: gate 或新增 G5 节点
+#   2. gates 改成 [G1, G2G3, G5, G6, G7]
+#   3. S6-verify 的 needs 加上 G5，并给 G5 写 ask / ifRejected / binds / rejectTargets
+# 未开启时 S5-review 是 review 节点：清单三项，连续 2 轮 fail 才升级给人。

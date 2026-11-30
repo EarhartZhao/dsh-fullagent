@@ -224,7 +224,7 @@ depth 3: N = R × (1 + T + T·W)
 
 ## 6. 引擎 core
 
-### 6.1 边界（硬要求，由用例 ⑮ 静态扫描保证）
+### 6.1 边界（硬要求，由用例 X1 静态扫描保证）
 
 `src/host/engine/core.js`：
 
@@ -243,7 +243,11 @@ parse(def)                                  // 定义 → 图；环/悬空 needs
 start(def, {now, id, policyVersion})        // → events[]
 ready(snapshot)                             // → nodeId[]
 activate(snapshot, nodeId)                  // → events[]
-report(snapshot, {nodeId, taskId, kind, evidence, artifacts, attention}) // → events[] | error
+report(snapshot, {nodeId, taskId, kind, evidence, artifacts, review, attention})
+  // kind: ready | blocked | failed | handback | attention
+  // review: {checklist:[{id, status, evidence}]}   // kind=review 节点的产物，结构化 YAML
+  // 一次 report 必须同时覆盖：DoD(machine+forbidden) · 工件闭合(outputs == artifacts) · review 三校验
+  // → events[] | error
 sign(snapshot, {gateId, decision, note, rejectTarget, reasonCode, bound}) // core 只比对 hash
 rebuild(snapshot, {taskId})                 // → events[] + redeliver[]
 peer(snapshot, {from, to, path, text})      // → events[] | BudgetExceeded
@@ -271,7 +275,9 @@ replay(events)                              // 与 snapshot 必须等价
 | `GateNotSignable` | agent 试图 pass gate | 拒 + `node.rejected` |
 | `IllegalTransition` | 目标不在可流转集合 | 拒 + 返回可选集合 |
 | `DoDNotMet` | 机器校验不过 | 拒 + 缺哪项 |
-| `DoDUnregistered` | `dod.machine` 里的 id 不在注册表 | **定义错误**，拒绝启动 |
+| `DoDUnregistered` | `dod.machine` 的 id 不在注册表 | **定义错误**，拒绝启动 |
+| `DoDScriptMissing` | 注册表指向的脚本 ENOENT | 判**失败**，绝不当通过 |
+| `ForbiddenUnregistered` | `dod.forbidden` 的规则不在注册表 | **定义错误**，拒绝启动 |
 | `ArtifactClosureBroken` | `outputs` ≠ `meta.json.artifacts` | 拒 |
 | `ForbiddenHit` | 命中 `dod.forbidden` | 拒 + 命中项 |
 | `BudgetExceeded` | 对话/配额/token | 升级给角色 Agent |
@@ -296,6 +302,12 @@ dodRegistry:                       # v1.1 新增：DoD 条目必须注册
     expectExit: 0
     timeoutMs: 60000
     onFail: "验收条目缺失或不可解析"
+forbiddenRegistry:                # 负面规则同样必须注册
+  no-secret:            { scan: "diff", pattern: "secret|token|api[_-]?key", onHit: "block" }
+  no-new-high-risk-dep: { scan: "package", onHit: "block" }
+  no-lockfile-change:   { scan: "diff", pattern: "package-lock\.json|pnpm-lock\.yaml", onHit: "block" }
+  no-upstream-mutation: { scan: "artifact-hash", against: "signed", onHit: "block" }
+  no-write-outside-node:{ scan: "paths", root: "runs/<runId>/<node>", onHit: "block" }
 nodes:
   - id: S1-product
     owner: 产品
@@ -314,7 +326,7 @@ nodes:
     kind: review
     checklistFrom: pipeline        # 清单由定义给，不由 agent 想
     checklist: [acceptance-parseable, error-states-covered, permission-defined]
-    outputs: [reviews/S1-testable.md]
+    outputs: [reviews/S1-testable.yaml]   # 结构化：{checklist:[{id,status,evidence}]}
   - id: S1-gate
     kind: gate
     needs: [S1-product, S1-review-test]
@@ -343,9 +355,10 @@ nodes:
 | # | 补充 | 规则 |
 |---|---|---|
 | 1 | **DoD 注册表** | `dod.machine` 的条目必须在 `dodRegistry` 里注册（cmd + expectExit + timeout + onFail）。只写名字没实现 = **定义错误**，拒绝启动，不许静默跳过 |
-| 2 | **负面清单 `dod.forbidden`** | 正向命令表达不了的：新增高危依赖、diff 含密钥、偷改 lockfile、写到允许目录外 |
+| 2 | **负面清单 + 独立注册表** | `dod.forbidden` 的规则同样要注册（`forbiddenRegistry`），未注册 = 定义错误。内置五条：`no-secret`、`no-new-high-risk-dep`、`no-lockfile-change`、`no-upstream-mutation`、`no-write-outside-node`。**所有 work 节点默认挂 `no-upstream-mutation`**（防止改了已签字工件、签字记录还绑着旧版） |
 | 3 | **工件闭合** | `outputs` 必须与 `meta.json.artifacts` **完全相等**；多出未登记工件即失败（防"隐藏工件"绕开 DoD） |
 | 4 | **DoD 版本化** | DoD 与阈值进 `policyVersion`，run 创建时快照；改 DoD 不追改在跑的 run。`run.json` **现在就要留字段**，后加会动所有 payload |
+| 5 | **脚本缺失即失败** | `dodRegistry` 指向的脚本不存在（ENOENT）判**失败**，不是通过。否则开工第一天所有 DoD 都是绿的，比没写更危险 |
 
 ### 7.4 review 节点三校验（v1.1 新增）
 
@@ -679,7 +692,7 @@ Task Agent 的初始上下文只含：节点目标、上游工件清单（路径
 | **工件与门禁** | **⑮⑯⑰** | **hash 签字/过门重算、hash 失效重开、工件闭合**（原文一条没有） |
 | **DoD** | **⑲⑳㉑** | 注册表缺失即启动失败、forbidden 命中、review 三校验 |
 | **重建窗口** | **㉒㉓** | 重建期间到达的消息、重复重建不重投 |
-| core 边界 | ⑮前置 | 静态扫描：不 import DSH、不调 now/uuid、不读文件 |
+| core 边界 | **X1** | 静态扫描：不 import DSH、不调 now/uuid、不读文件 |
 | 对话 | ㉕ | 预算、升级 |
 
 ### 14.2 反向自检（白名单固定）
@@ -687,7 +700,7 @@ Task Agent 的初始上下文只含：节点目标、上游工件清单（路径
 把引擎换成"读-改-写"朴素实现：
 
 - **允许绿**：②⑥⑦⑧
-- **必须红**：①③④⑤⑨⑩⑪⑫⑬⑭⑮–㉕
+- **必须红**：①③④⑤⑨⑩⑪⑫⑬⑭⑮–㉕、X1
 
 不固定名单，换一版 buggy 实现凑出别的绿也算通过。
 
@@ -741,9 +754,11 @@ M1 前不改 `goals.js`（除方案 A 的只读适配）。
 
 ---
 
-## 17. 待拍板
+## 17. 已拍板
 
-| # | 问题 | 建议 |
+**2026-11-30 确认**：房间归属 **A**；全局轮次门 **8**；**G5 可选默认关**；**MVP 两层、嵌套进 M3**；事件命名以文档为准；`path` 用 task id 链。
+
+| # | 问题 | 结论 |
 |---|---|---|
 | 1 | 房间归属 A / B | **A** |
 | 2 | 全局轮次门初值 8 / 12 / 16 | 先 8，压测后调 |
