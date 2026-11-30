@@ -1,0 +1,817 @@
+// Run state machine. Pure functions only: the adapter owns the journal, the clock and
+// the sessions. Every action takes a snapshot and returns the events that follow from
+// it; `snapshot(events)` replays the same log to the same state.
+import { EVENT, event, fail, result } from './events.js'
+import { parse } from './graph.js'
+import { BLOCKED_REASONS, checkActivation, quotaOf } from './quota.js'
+import { changeArtifact } from './gates.js'
+
+export { parse } from './graph.js'
+export { sign, changeArtifact, registerArtifact, verifyBindings } from './gates.js'
+export { peer, closePeer } from './dialog.js'
+export { BLOCKED_REASONS, blockedGroupOf, checkDepth } from './quota.js'
+
+const TASK_ACTIVE = new Set(['queued', 'working', 'reported', 'blocked', 'lost'])
+const NODE_OPEN = new Set(['pending', 'stale', 'changes_requested'])
+const REPORT_KINDS = new Set(['ready', 'blocked', 'failed', 'handback', 'attention'])
+
+export function emptyState() {
+  return {
+    runId: null,
+    pipeline: null,
+    policyVersion: null,
+    status: 'created',
+    seq: 0,
+    nodes: {},
+    nodeOrder: [],
+    tasks: {},
+    pairs: {},
+    roots: {},
+    inbox: {},
+    escalations: [],
+    artifacts: {},
+    gates: {},
+    attention: {},
+    quota: { running: 0 },
+    seen: {},
+    recovered: null,
+  }
+}
+
+const now = input => (input?.at === undefined ? undefined : input.at)
+
+function emitAll(state) {
+  let seq = state.seq
+  return (kind, payload = {}) => ({ ...event(kind, payload), seq: ++seq })
+}
+
+function decrementRunning(state) {
+  state.quota.running = Math.max(0, (state.quota.running ?? 0) - 1)
+  for (const node of Object.values(state.nodes)) {
+    if (node.blockedReason === 'quota') node.blockedReason = null
+  }
+}
+
+function taskStatusOf(kind) {
+  return kind === 'failed' ? 'failed'
+    : kind === 'blocked' ? 'blocked'
+      : kind === 'handback' ? 'handback'
+        : kind === 'attention' ? 'blocked'
+          : 'reported'
+}
+
+// The single event-sourcing fold. Every field the panel or the scheduler reads is
+// derived here from event payloads; nothing is read from the wall clock or a session.
+export function apply(state, entry) {
+  if (entry === undefined || entry === null) return state
+  state.seq = Math.max(state.seq, Number.isInteger(entry.seq) ? entry.seq : state.seq + 1)
+  if (entry.id !== undefined) state.seen[entry.id] = true
+  const at = entry.at
+  if (at !== undefined) state.updatedAt = at
+
+  switch (entry.kind) {
+    case EVENT.RUN_STARTED: {
+      const pipeline = entry.pipeline
+      state.runId = entry.runId
+      state.pipeline = pipeline
+      state.policyVersion = entry.policyVersion ?? pipeline?.policyVersion ?? null
+      state.status = 'running'
+      state.startedAt = at
+      state.nodeOrder = pipeline?.nodes?.map(node => node.id) ?? []
+      for (const node of pipeline?.nodes ?? []) {
+        state.nodes[node.id] = {
+          id: node.id,
+          kind: node.kind,
+          owner: node.owner,
+          needs: [...node.needs],
+          outputs: [...node.outputs],
+          dod: node.dod,
+          checklist: [...node.checklist],
+          status: 'pending',
+          blockedReason: null,
+          attempt: 0,
+          taskId: null,
+          artifacts: [],
+          rejected: 0,
+        }
+        if (node.kind === 'gate') {
+          state.gates[node.id] = {
+            id: node.id,
+            state: 'closed',
+            approver: 'human',
+            ask: node.ask ?? [],
+            binds: node.binds ?? [],
+            rejectTargets: node.rejectTargets ?? [],
+            decision: null,
+            baseline: [],
+          }
+        }
+      }
+      break
+    }
+    case EVENT.RUN_PAUSED:
+      state.status = 'paused'
+      break
+    case EVENT.RUN_RESUMED:
+      state.status = 'running'
+      break
+    case EVENT.RUN_COMPLETED:
+      state.status = 'completed'
+      state.endedAt = at
+      state.summary = entry.summary ?? null
+      break
+    case EVENT.RUN_FAILED:
+      state.status = 'failed'
+      state.endedAt = at
+      state.failure = entry.reason ?? null
+      break
+    case EVENT.NODE_ACTIVATED: {
+      const node = state.nodes[entry.nodeId]
+      if (node === undefined) break
+      node.status = 'active'
+      node.blockedReason = 'running'
+      node.attempt = entry.attempt ?? (node.attempt ?? 0) + 1
+      if (entry.taskId !== undefined) node.taskId = entry.taskId
+      if (node.kind !== 'gate') state.quota.running = (state.quota.running ?? 0) + 1
+      break
+    }
+    case EVENT.TASK_SPAWNED: {
+      state.tasks[entry.taskId] = {
+        id: entry.taskId,
+        nodeId: entry.nodeId,
+        owner: entry.owner,
+        status: 'queued',
+        stage: 'idle',
+        generation: 0,
+        workers: { active: 0, limit: entry.workersLimit ?? quotaOf(state).workersPerTask },
+        mandate: entry.mandate ?? null,
+        depth: entry.depth ?? 1,
+        dialogs: 0,
+        startedAt: at,
+      }
+      state.inbox[entry.taskId] ??= []
+      break
+    }
+    case EVENT.TASK_REPORTED: {
+      const task = state.tasks[entry.taskId]
+      if (task !== undefined) {
+        task.status = taskStatusOf(entry.reportKind)
+        task.stage = entry.reportKind === 'ready' ? 'reported' : entry.reportKind === 'attention' ? 'waiting_decision' : 'blocked'
+        task.report = {
+          kind: entry.reportKind,
+          evidence: entry.evidence ?? null,
+          artifacts: entry.artifacts ?? [],
+          review: entry.review ?? null,
+          checks: entry.checks ?? [],
+          forbidden: entry.forbidden ?? [],
+          attention: entry.attention ?? null,
+        }
+        task.updatedAt = at
+        if (entry.reportKind === 'failed') task.error = entry.evidence ?? entry.reason ?? 'failed'
+        const reportedNode = state.nodes[task.nodeId]
+        if (reportedNode !== undefined) {
+          if (entry.reportKind === 'blocked') reportedNode.blockedReason = entry.blockedReason ?? 'blocked_external'
+          if (entry.reportKind === 'failed') reportedNode.blockedReason = 'failed'
+          if (entry.reportKind === 'handback') reportedNode.blockedReason = 'upstream'
+          if (entry.reportKind === 'failed' || entry.reportKind === 'blocked') reportedNode.status = 'blocked'
+        }
+      }
+      break
+    }
+    case EVENT.NODE_COMPLETED: {
+      const node = state.nodes[entry.nodeId]
+      if (node !== undefined) {
+        node.status = 'passed'
+        node.blockedReason = null
+        node.completedAt = at
+        node.evidence = entry.evidence ?? null
+      }
+      const task = entry.taskId === undefined ? undefined : state.tasks[entry.taskId]
+      if (task !== undefined) task.status = 'done'
+      if (node !== undefined && node.kind !== 'gate') decrementRunning(state)
+      break
+    }
+    case EVENT.NODE_REJECTED: {
+      const node = state.nodes[entry.nodeId]
+      if (node === undefined) break
+      node.rejected = (node.rejected ?? 0) + 1
+      node.lastRejected = { attempted: entry.attempted ?? null, reason: entry.reason ?? null, at, code: entry.code ?? null }
+      if (entry.status !== undefined) node.status = entry.status
+      if (entry.blockedReason !== undefined) node.blockedReason = entry.blockedReason
+      if (entry.release === true) decrementRunning(state)
+      if (entry.reason === 'review-failed' && entry.taskId !== undefined) {
+        const failedTask = state.tasks[entry.taskId]
+        if (failedTask !== undefined) failedTask.status = 'failed'
+      }
+      break
+    }
+    case EVENT.NODE_STALE: {
+      const node = state.nodes[entry.nodeId]
+      if (node === undefined) break
+      node.status = 'stale'
+      node.blockedReason = 'upstream'
+      node.staleReason = entry.reason ?? null
+      if (node.kind === 'gate') {
+        const gate = state.gates[entry.nodeId]
+        if (gate !== undefined) {
+          gate.state = 'open'
+          gate.decision = null
+        }
+      }
+      const task = node.taskId === undefined ? undefined : state.tasks[node.taskId]
+      if (task !== undefined && TASK_ACTIVE.has(task.status)) {
+        decrementRunning(state)
+        task.status = 'stale'
+      }
+      break
+    }
+    case EVENT.TASK_LOST: {
+      const task = state.tasks[entry.taskId]
+      if (task !== undefined) {
+        if (TASK_ACTIVE.has(task.status)) decrementRunning(state)
+        task.status = 'lost'
+        task.stage = 'blocked'
+        task.lostReason = entry.reason ?? 'session lost'
+      }
+      const node = task === undefined ? undefined : state.nodes[task.nodeId]
+      if (node !== undefined) node.blockedReason = 'failed'
+      break
+    }
+    case EVENT.TASK_REBUILT: {
+      const task = state.tasks[entry.taskId]
+      if (task !== undefined) {
+        task.status = 'queued'
+        task.stage = 'idle'
+        task.generation = entry.generation ?? (task.generation ?? 0) + 1
+        task.rebuiltFromSeq = entry.fromSeq
+        delete task.lostReason
+        state.quota.running = (state.quota.running ?? 0) + 1
+      }
+      break
+    }
+    case EVENT.ARTIFACT_REGISTERED:
+    case EVENT.ARTIFACT_CHANGED: {
+      const record = { path: entry.path, sha256: entry.sha256, nodeId: entry.nodeId }
+      state.artifacts[entry.path] = record
+      const node = state.nodes[entry.nodeId]
+      if (node !== undefined) {
+        node.artifacts = node.artifacts.filter(item => item.path !== entry.path)
+        node.artifacts.push(record)
+      }
+      break
+    }
+    case EVENT.GATE_OPENED: {
+      const gate = state.gates[entry.gateId]
+      if (gate !== undefined) {
+        gate.state = 'open'
+        gate.openedAt = at
+        gate.baseline = entry.baseline ?? []
+        gate.decision = null
+      }
+      break
+    }
+    case EVENT.GATE_SIGNED: {
+      const gate = state.gates[entry.gateId]
+      if (gate !== undefined) {
+        gate.state = 'signed'
+        gate.decision = { by: entry.by ?? 'human', at, note: entry.note ?? null, bound: entry.bound ?? [] }
+      }
+      break
+    }
+    case EVENT.GATE_REJECTED: {
+      const gate = state.gates[entry.gateId]
+      if (gate !== undefined) {
+        gate.state = 'rejected'
+        gate.decision = { target: entry.target, reasonCode: entry.reasonCode, note: entry.note ?? '', at }
+      }
+      break
+    }
+    case EVENT.GATE_REOPENED: {
+      const gate = state.gates[entry.gateId]
+      if (gate !== undefined) {
+        gate.state = 'open'
+        gate.decision = null
+        gate.lastReopenedReason = entry.reason ?? null
+      }
+      break
+    }
+    case EVENT.PEER_MESSAGE: {
+      const key = [entry.from, entry.to].sort().join('|')
+      state.pairs[key] = (state.pairs[key] ?? 0) + 1
+      const root = (state.roots[entry.rootId] ??= { rootId: entry.rootId, origin: entry.from, messages: 0, edges: [], chain: [], hop: 0, rejected: 0 })
+      root.messages += 1
+      root.hop = Math.max(root.hop, entry.hop ?? entry.path?.length ?? 1)
+      for (const id of entry.path ?? []) if (!root.chain.includes(id)) root.chain.push(id)
+      const edge = `${entry.from}>${entry.to}`
+      if (!root.edges.includes(edge)) root.edges.push(edge)
+      const task = state.tasks[entry.from]
+      if (task !== undefined) task.dialogs = (task.dialogs ?? 0) + 1
+      break
+    }
+    case EVENT.PEER_REJECTED: {
+      const root = (state.roots[entry.rootId] ??= { rootId: entry.rootId, origin: entry.from, messages: 0, edges: [], chain: [], hop: 0, rejected: 0 })
+      root.rejected = (root.rejected ?? 0) + 1
+      if (!state.escalations.some(item => item.rootId === entry.rootId)) {
+        const task = state.tasks[entry.from]
+        state.escalations.push({
+          taskId: entry.from,
+          owner: task?.owner ?? null,
+          role: task?.owner ?? null,
+          rootId: entry.rootId,
+          reason: entry.reason,
+          at,
+        })
+      }
+      break
+    }
+    case EVENT.PEER_CLOSED: {
+      const root = state.roots[entry.rootId]
+      if (root !== undefined) {
+        root.closed = true
+        root.closeReason = entry.reason ?? 'closed'
+      }
+      break
+    }
+    case EVENT.QUOTA_BLOCKED: {
+      const node = state.nodes[entry.nodeId]
+      if (node !== undefined) node.blockedReason = 'quota'
+      state.quota.lastBlocked = { nodeId: entry.nodeId, reason: entry.reason, at }
+      break
+    }
+    case EVENT.QUOTA_RELEASED:
+      state.quota.lastReleased = { nodeId: entry.nodeId ?? null, at }
+      break
+    case EVENT.ATTENTION_RAISED: {
+      const id = entry.attentionId ?? `${entry.taskId}:${state.seq}`
+      state.attention[id] = {
+        id,
+        taskId: entry.taskId,
+        nodeId: entry.nodeId,
+        question: entry.question,
+        options: entry.options ?? [],
+        reason: entry.reason ?? 'question',
+        raisedAt: at,
+        answered: null,
+      }
+      const node = state.nodes[entry.nodeId]
+      if (node !== undefined) node.blockedReason = 'human_decision'
+      break
+    }
+    case EVENT.ATTENTION_ANSWERED: {
+      const item = state.attention[entry.attentionId]
+      if (item !== undefined) {
+        item.answered = entry.answer ?? ''
+        item.answeredAt = at
+      }
+      const node = item === undefined ? undefined : state.nodes[item.nodeId]
+      if (node !== undefined) node.blockedReason = 'running'
+      break
+    }
+    case EVENT.USER_MESSAGE: {
+      const box = (state.inbox[entry.taskId] ??= [])
+      if (!box.some(message => message.id === entry.messageId)) {
+        box.push({ id: entry.messageId, text: entry.text ?? '', delivered: false, at })
+      }
+      break
+    }
+    case EVENT.USER_DELIVERED: {
+      const message = (state.inbox[entry.taskId] ?? []).find(item => item.id === entry.messageId)
+      if (message !== undefined) message.delivered = true
+      break
+    }
+    case EVENT.RECOVERY_TRUNCATED:
+      state.recovered = { truncated: entry.bytes }
+      break
+    default:
+      break
+  }
+  return state
+}
+
+export function snapshot(events = []) {
+  const state = emptyState()
+  for (const entry of events) apply(state, entry)
+  return state
+}
+
+export const replay = snapshot
+
+// A helper for tests and the adapter: build the next event from the snapshot's seq so a
+// pure action's output is already ordered. The journal rewrites seq only if it needs to.
+function nextEvent(state) {
+  return emitAll(state)
+}
+
+export function start(def, options = {}) {
+  if (def === null || def === undefined) fail('IllegalGraph', 'A pipeline definition is required.', {})
+  const pipeline = parse(def)
+  const id = typeof options.id === 'function' ? options.id() : options.id
+  const runId = String(options.runId ?? id ?? `${pipeline.pipeline}-1`)
+  const at = typeof options.now === 'function' ? options.now() : options.now ?? options.at
+  const make = nextEvent(emptyState())
+  const entry = make(EVENT.RUN_STARTED, {
+    runId,
+    pipeline,
+    policyVersion: options.policyVersion ?? pipeline.policyVersion,
+    ...(at === undefined ? {} : { at }),
+  })
+  return result([entry], { runId, pipeline })
+}
+
+const openAttentionOn = (state, nodeId) => Object.values(state.attention).some(item => item.nodeId === nodeId && item.answered === null)
+
+export function ready(state) {
+  if (state.status !== 'running') return []
+  const out = []
+  for (const id of state.nodeOrder) {
+    const node = state.nodes[id]
+    if (node === undefined || !NODE_OPEN.has(node.status) || node.blockedReason === 'quota') continue
+    if (openAttentionOn(state, id)) continue
+    if (node.needs.every(need => state.nodes[need]?.status === 'passed')) out.push(id)
+  }
+  return out
+}
+
+// Starts one node. A gate opens its card; a work/review node gets a fresh task id.
+// A quota refusal is an event, not an exception, so the pump can retry after a release.
+export function activate(state, nodeId) {
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (!NODE_OPEN.has(node.status)) fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; it cannot start.`, { nodeId, status: node.status })
+  const waiting = node.needs.filter(need => state.nodes[need]?.status !== 'passed')
+  if (waiting.length > 0) fail('IllegalTransition', `Node "${nodeId}" still needs ${waiting.join(', ')}.`, { nodeId, waiting })
+  if (openAttentionOn(state, nodeId)) fail('IllegalTransition', `Node "${nodeId}" waits for a person; answer the open attention first.`, { nodeId })
+  const make = nextEvent(state)
+  if (node.kind !== 'gate') {
+    const verdict = checkActivation(state, node)
+    if (!verdict.ok) {
+      const reason = verdict.reason === 'role' ? 'role-limit' : 'global-limit'
+      return result([make(EVENT.QUOTA_BLOCKED, { nodeId, reason, ...verdict })], { accepted: false, blocked: true, reason: verdict.reason })
+    }
+  }
+  const attempt = (node.attempt ?? 0) + 1
+  const taskId = `${nodeId}#${attempt}`
+  const events = [make(EVENT.NODE_ACTIVATED, { nodeId, attempt, ...(node.kind === 'gate' ? {} : { taskId }) })]
+  if (node.kind === 'gate') {
+    const gate = state.gates[nodeId]
+    const baseline = (gate?.binds ?? []).map(path => ({ path, sha256: state.artifacts[path]?.sha256 ?? null }))
+    events.push(make(EVENT.GATE_OPENED, {
+      gateId: nodeId,
+      ask: gate?.ask ?? [],
+      binds: gate?.binds ?? [],
+      ifRejected: (gate?.ask ?? []).map(item => item.ifRejected),
+      baseline,
+      at: now({}),
+    }))
+  } else {
+    events.push(make(EVENT.TASK_SPAWNED, {
+      taskId, nodeId, owner: node.owner, workersLimit: quotaOf(state).workersPerTask, depth: 1,
+    }))
+  }
+  return result(events, { accepted: true, nodeId, ...(node.kind === 'gate' ? {} : { taskId }) })
+}
+
+function knownTask(state, taskId) {
+  const task = state.tasks[taskId]
+  if (task === undefined) fail('IllegalTransition', `Unknown task "${taskId}".`, { taskId })
+  return task
+}
+
+// Accept the shapes an adapter or a test naturally produces: arrays or id→result maps,
+// strings or {rule} entries, and an artifacts map as well as an array.
+function normalizeChecks(checks) {
+  if (Array.isArray(checks)) return checks
+  if (checks === null || typeof checks !== 'object') return []
+  return Object.entries(checks).map(([id, value]) => (value !== null && typeof value === 'object' ? { id, ...value } : { id, exitCode: value }))
+}
+
+function normalizeForbidden(forbidden) {
+  if (!Array.isArray(forbidden)) return forbidden === undefined || forbidden === null ? [] : [forbidden]
+  return forbidden.map(item => (typeof item === 'string' ? { rule: item } : item)).filter(Boolean)
+}
+
+function normalizeArtifacts(artifacts) {
+  if (Array.isArray(artifacts)) return artifacts
+  if (artifacts === null || typeof artifacts !== 'object') return []
+  return Object.entries(artifacts).map(([path, sha256]) => (sha256 !== null && typeof sha256 === 'object' ? { path, ...sha256 } : { path, sha256 }))
+}
+
+function checkMachine(state, node, checks, artifacts = []) {
+  const registry = state.pipeline?.dodRegistry ?? {}
+  const byId = new Map((checks ?? []).map(item => [String(item.id), item]))
+  const present = new Set([...artifacts.map(item => item.path), ...Object.keys(state.artifacts)])
+  const missing = []
+  const failed = []
+  const absent = []
+  for (const id of node.dod?.machine ?? []) {
+    if (id.startsWith('file:')) {
+      if (!present.has(id.slice(5))) missing.push(id)
+      continue
+    }
+    const item = byId.get(id)
+    if (item === undefined) {
+      missing.push(id)
+      continue
+    }
+    if (item.missing === true || item.exitCode === 'ENOENT' || item.error === 'ENOENT') {
+      absent.push(id)
+      continue
+    }
+    const expected = registry[id]?.expectExit ?? 0
+    if (Number(item.exitCode) !== expected) failed.push({ id, expected, got: item.exitCode, output: item.output ?? null })
+  }
+  if (absent.length > 0) fail('DoDScriptMissing', `DoD script missing for ${absent.join(', ')}; a missing script is a failure, not a pass.`, { nodeId: node.id, missing: absent })
+  if (missing.length > 0) fail('DoDNotMet', `DoD checks missing: ${missing.join(', ')}.`, { nodeId: node.id, missing })
+  if (failed.length > 0) fail('DoDNotMet', `DoD failed: ${failed.map(item => `${item.id} (expected ${item.expected}, got ${item.got})`).join(', ')}.`, { nodeId: node.id, failed })
+}
+
+function checkForbidden(state, node, hits) {
+  const entries = Array.isArray(hits) ? hits : []
+  if (entries.length === 0) return
+  const unknown = entries.filter(item => state.pipeline?.forbiddenRegistry?.[item.rule] === undefined)
+  if (unknown.length > 0) {
+    fail('ForbiddenUnregistered', `Unknown forbidden rule(s): ${unknown.map(item => item.rule).join(', ')}.`, { nodeId: node.id, unknown: unknown.map(item => item.rule) })
+  }
+  fail('ForbiddenHit', `Forbidden rule hit: ${entries.map(item => item.rule).join(', ')}.`, { nodeId: node.id, hits: entries })
+}
+
+function checkClosure(state, node, artifacts) {
+  const got = new Map()
+  for (const item of Array.isArray(artifacts) ? artifacts : []) {
+    const path = String(item?.path ?? '')
+    if (path === '') continue
+    const sha256 = String(item.sha256 ?? state.artifacts[path]?.sha256 ?? '')
+    if (sha256 === '') fail('ArtifactClosureBroken', `Artifact "${path}" has no sha256.`, { nodeId: node.id, path })
+    got.set(path, sha256)
+  }
+  const want = new Set(node.outputs ?? [])
+  const missing = [...want].filter(path => !got.has(path))
+  const extra = [...got.keys()].filter(path => !want.has(path))
+  if (missing.length > 0 || extra.length > 0) {
+    fail('ArtifactClosureBroken', `Artifacts of "${node.id}" do not match outputs: missing [${missing.join(', ')}], extra [${extra.join(', ')}].`, { nodeId: node.id, missing, extra })
+  }
+  return got
+}
+
+function evidenceOk(evidence) {
+  if (evidence === undefined || evidence === null) return false
+  if (typeof evidence === 'object') {
+    if (typeof evidence.file === 'string' && Number.isInteger(evidence.line)) return true
+    if (typeof evidence.command === 'string' && Number.isInteger(evidence.exitCode)) return true
+    return false
+  }
+  const text = String(evidence).trim()
+  if (text === '') return false
+  return /(^|\s)[^\s:]+:\d+/.test(text) || /exit\s*(code\s*)?\(?-?\d+/i.test(text) || /退出码\s*-?\d+/.test(text)
+}
+
+function checkReview(state, node, review) {
+  const given = Array.isArray(review?.checklist) ? review.checklist : []
+  const byId = new Map()
+  for (const item of given) {
+    const id = String(item?.id ?? '')
+    if (id === '') continue
+    if (byId.has(id)) fail('ReviewChecklistIncomplete', `Review "${node.id}" reports "${id}" twice.`, { nodeId: node.id, id })
+    byId.set(id, item)
+  }
+  const want = node.checklist ?? []
+  const missing = want.filter(id => !byId.has(id))
+  const extra = [...byId.keys()].filter(id => !want.includes(id))
+  if (missing.length > 0 || extra.length > 0) {
+    fail('ReviewChecklistIncomplete', `Review "${node.id}" must cover every checklist item: missing [${missing.join(', ')}], extra [${extra.join(', ')}].`, { nodeId: node.id, missing, extra })
+  }
+  let failed = false
+  for (const id of want) {
+    const item = byId.get(id)
+    const status = String(item?.status ?? item?.result ?? '')
+    if (status !== 'pass' && status !== 'fail') fail('ReviewChecklistIncomplete', `Review item "${id}" needs status pass or fail.`, { nodeId: node.id, id })
+    if (!evidenceOk(item?.evidence)) fail('ReviewChecklistIncomplete', `Review item "${id}" needs evidence (file:line or command + exit code).`, { nodeId: node.id, id })
+    if (status === 'fail') failed = true
+  }
+  return { failed }
+}
+
+// One report covers all three closures in one step: machine DoD, forbidden rules and
+// artifact/output equality, plus the review checklist when the node is a review.
+export function report(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  const rawKind = String(input.kind ?? 'ready')
+  const kind = rawKind === 'pass' || rawKind === 'done' ? 'ready' : rawKind
+  if (!REPORT_KINDS.has(kind)) fail('IllegalTransition', `Unknown report kind "${rawKind}".`, { nodeId, kind: rawKind })
+  const task = input.taskId === undefined ? undefined : knownTask(state, String(input.taskId))
+  if (task !== undefined && task.nodeId !== nodeId) fail('IllegalTransition', `Task "${task.id}" belongs to "${task.nodeId}", not "${nodeId}".`, { nodeId, taskId: task.id })
+  if (task !== undefined && !['queued', 'working', 'blocked'].includes(task.status)) {
+    fail('IllegalTransition', `Task "${task.id}" is ${task.status}; only a running task can report.`, { nodeId, taskId: task.id, status: task.status })
+  }
+  if (node.kind === 'gate') {
+    // A machine report on a gate is refused and audited; it never changes the status.
+    const make = nextEvent(state)
+    return result([make(EVENT.NODE_REJECTED, { nodeId, taskId: input.taskId ?? null, attempted: 'task.reported', reason: 'gate-requires-human', code: 'GateNotSignable', at: now(input) })],
+      { accepted: false, code: 'GateNotSignable' })
+  }
+  if (node.status !== 'active') fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; report needs it to be active.`, { nodeId, status: node.status })
+  const make = nextEvent(state)
+  const taskId = task?.id ?? node.taskId
+  if (kind === 'attention') {
+    const attention = input.attention ?? {}
+    const attentionId = `${taskId}:${state.seq + 1}`
+    const events = [
+      make(EVENT.TASK_REPORTED, { taskId, nodeId, reportKind: 'attention', evidence: input.evidence ?? null, attention: { ...attention, id: attentionId }, at: now(input) }),
+      make(EVENT.ATTENTION_RAISED, { attentionId, taskId, nodeId, question: String(attention.question ?? ''), options: attention.options ?? [], reason: attention.reason ?? 'question', at: now(input) }),
+    ]
+    return result(events, { accepted: true, attentionId })
+  }
+  if (kind === 'blocked' || kind === 'failed' || kind === 'handback') {
+    const reason = kind === 'blocked'
+      ? (input.blockedReason === 'external' ? 'blocked_external' : BLOCKED_REASONS.includes(input.blockedReason) ? input.blockedReason : BLOCKED_REASONS.includes(input.reason) ? input.reason : 'blocked_external')
+      : kind === 'failed' ? 'failed' : 'upstream'
+    const events = [
+      make(EVENT.TASK_REPORTED, { taskId, nodeId, reportKind: kind, blockedReason: reason, evidence: input.evidence ?? null, reason: input.reason ?? null, at: now(input) }),
+      make(EVENT.NODE_REJECTED, {
+        nodeId, taskId, attempted: 'task.reported', reason: kind,
+        status: kind === 'handback' ? 'pending' : 'blocked',
+        blockedReason: reason, release: true, at: now(input),
+      }),
+    ]
+    return result(events, { accepted: true, blockedReason: reason })
+  }
+
+  const checks = normalizeChecks(input.checks ?? input.machine ?? input.dod?.machine)
+  const forbidden = normalizeForbidden(input.forbidden ?? input.forbiddenHits ?? input.dod?.forbidden)
+  const rawArtifacts = normalizeArtifacts(input.artifacts)
+  checkMachine(state, node, checks, rawArtifacts)
+  checkForbidden(state, node, forbidden)
+  const artifacts = checkClosure(state, node, rawArtifacts)
+  let review
+  if (node.kind === 'review') review = checkReview(state, node, input.review ?? (Array.isArray(input.checklist) ? { checklist: input.checklist } : undefined))
+
+  const events = []
+  for (const [path, sha256] of artifacts) {
+    const previous = state.artifacts[path]
+    if (previous?.sha256 === sha256) continue
+    if (previous === undefined) {
+      events.push(make(EVENT.ARTIFACT_REGISTERED, { nodeId, path, sha256, at: now(input) }))
+    } else {
+      // A changed artifact is not a fresh registration: signed gates that bind it lose
+      // their signature and their downstream goes stale.
+      events.push(...changeArtifact(state, { nodeId, path, sha256, at: now(input) }))
+    }
+  }
+  events.unshift(make(EVENT.TASK_REPORTED, {
+    taskId, nodeId, reportKind: 'ready',
+    evidence: input.evidence ?? null,
+    artifacts: [...artifacts].map(([path, sha256]) => ({ path, sha256 })),
+    review: input.review ?? null,
+    checks,
+    forbidden,
+    at: now(input),
+  }))
+
+  if (node.kind === 'review' && review.failed) {
+    const attempt = node.attempt ?? 0
+    events.push(make(EVENT.NODE_REJECTED, {
+      nodeId, taskId, attempted: 'review', reason: 'review-failed',
+      status: 'changes_requested', blockedReason: attempt >= 2 ? 'human_decision' : 'running',
+      release: true, at: now(input),
+    }))
+    if (attempt >= 2) {
+      events.push(make(EVENT.ATTENTION_RAISED, {
+        attentionId: `${taskId}:${state.seq + events.length + 1}`,
+        taskId, nodeId,
+        question: `Review "${nodeId}" failed twice; decide whether the upstream work should change.`,
+        options: ['rework upstream', 'accept with the open findings', 'stop the run'],
+        reason: 'review-escalation',
+        at: now(input),
+      }))
+    }
+    return result(events, { accepted: true, changesRequested: true, escalated: attempt >= 2 })
+  }
+
+  events.push(make(EVENT.NODE_COMPLETED, {
+    nodeId, taskId,
+    evidence: input.evidence ?? null,
+    artifacts: [...artifacts].map(([path, sha256]) => ({ path, sha256 })),
+    at: now(input),
+  }))
+  return result(events, { accepted: true, nodeId, taskId })
+}
+
+export function rebuild(state, input = {}) {
+  const taskId = String(input.taskId ?? '')
+  const task = state.tasks[taskId]
+  if (task === undefined) return result([], { rebuilt: false, reason: 'unknown-task' })
+  if (task.status !== 'lost') return result([], { rebuilt: false, reason: 'not-lost' })
+  const make = nextEvent(state)
+  const generation = (task.generation ?? 0) + 1
+  const messages = (state.inbox[taskId] ?? []).filter(message => !message.delivered)
+  const events = [make(EVENT.TASK_REBUILT, {
+    taskId, generation, fromSeq: state.seq,
+    messages: messages.map(message => ({ id: message.id, text: message.text })),
+    at: now(input),
+  })]
+  for (const message of messages) {
+    events.push(make(EVENT.USER_DELIVERED, { taskId, messageId: message.id, generation, at: now(input) }))
+  }
+  return result(events, {
+    rebuilt: true,
+    generation,
+    delivered: messages.length,
+    redeliver: messages.length === 0 ? [] : [{ taskId, messages: messages.map(message => ({ id: message.id, text: message.text })) }],
+  })
+}
+
+export function userMessage(state, input = {}) {
+  const taskId = String(input.taskId ?? '')
+  knownTask(state, taskId)
+  const make = nextEvent(state)
+  const messageId = String(input.messageId ?? `um-${state.seq + 1}`)
+  const events = [make(EVENT.USER_MESSAGE, { taskId, messageId, text: String(input.text ?? ''), at: now(input) })]
+  if (state.tasks[taskId].status !== 'lost') {
+    events.push(make(EVENT.USER_DELIVERED, { taskId, messageId, generation: state.tasks[taskId].generation ?? 0, at: now(input) }))
+  }
+  return result(events, { messageId })
+}
+
+// The adapter confirms delivery after the new session really started; a rebuild never
+// marks a message delivered before that point.
+export function deliver(state, input = {}) {
+  const taskId = String(input.taskId ?? '')
+  knownTask(state, taskId)
+  const ids = new Set(Array.isArray(input.messageIds) ? input.messageIds.map(String) : [])
+  const make = nextEvent(state)
+  const events = []
+  for (const message of state.inbox[taskId] ?? []) {
+    if (message.delivered || !ids.has(message.id)) continue
+    events.push(make(EVENT.USER_DELIVERED, { taskId, messageId: message.id, generation: state.tasks[taskId].generation ?? 0, at: now(input) }))
+  }
+  return result(events, { delivered: events.length })
+}
+
+export function answerAttention(state, input = {}) {
+  const attentionId = String(input.attentionId ?? '')
+  const item = state.attention[attentionId]
+  if (item === undefined) fail('IllegalTransition', `Unknown attention "${attentionId}".`, { attentionId })
+  if (item.answered !== null) return result([], { accepted: false, reason: 'already-answered' })
+  const entry = nextEvent(state)(EVENT.ATTENTION_ANSWERED, { attentionId, answer: String(input.answer ?? ''), at: now(input) })
+  return result([entry], { accepted: true, attentionId })
+}
+
+export function pause(state) {
+  if (state.status !== 'running') return result([], { accepted: false, reason: 'not-running' })
+  return result([nextEvent(state)(EVENT.RUN_PAUSED, {})], { accepted: true })
+}
+
+export function resume(state) {
+  if (state.status !== 'paused') return result([], { accepted: false, reason: 'not-paused' })
+  return result([nextEvent(state)(EVENT.RUN_RESUMED, {})], { accepted: true })
+}
+
+export function complete(state, input = {}) {
+  if (state.status !== 'running') fail('IllegalTransition', `Run is ${state.status}; complete needs it to be running.`, { status: state.status })
+  const open = state.nodeOrder.filter(id => state.nodes[id]?.status !== 'passed')
+  if (open.length > 0) fail('IllegalTransition', `Nodes not passed: ${open.join(', ')}.`, { open })
+  return result([nextEvent(state)(EVENT.RUN_COMPLETED, { summary: input.summary ?? null, evidence: input.evidence ?? null, at: now(input) })], { accepted: true })
+}
+
+export function failRun(state, input = {}) {
+  if (state.status !== 'running' && state.status !== 'paused') return result([], { accepted: false, reason: 'not-running' })
+  return result([nextEvent(state)(EVENT.RUN_FAILED, { reason: input.reason ?? 'failed', at: now(input) })], { accepted: true })
+}
+
+// Effects are a pure projection of events; executing them is the adapter's job.
+export function effects(events = []) {
+  const out = { dispatch: [], notify: [], openGate: [], enqueue: [], redeliver: [], killSession: [] }
+  for (const entry of events) {
+    switch (entry.kind) {
+      case EVENT.TASK_SPAWNED:
+        out.dispatch.push({ taskId: entry.taskId, node: entry.nodeId, agentId: entry.owner, mode: entry.mode ?? 'worker' })
+        break
+      case EVENT.GATE_OPENED:
+        out.openGate.push({ gateId: entry.gateId, ask: entry.ask ?? [], binds: entry.binds ?? [], ifRejected: entry.ifRejected ?? [] })
+        break
+      case EVENT.QUOTA_BLOCKED:
+        out.enqueue.push({ nodeId: entry.nodeId, reason: entry.reason })
+        break
+      case EVENT.TASK_REBUILT:
+        out.redeliver.push({ taskId: entry.taskId, messages: entry.messages ?? [] })
+        break
+      case EVENT.ATTENTION_RAISED:
+        out.notify.push({ to: 'user', level: 'gate', text: entry.question ?? 'A decision is needed.' })
+        break
+      case EVENT.GATE_SIGNED:
+        out.notify.push({ to: 'user', level: 'gate', text: `Gate ${entry.gateId} signed.` })
+        break
+      case EVENT.GATE_REJECTED:
+        out.notify.push({ to: 'user', level: 'gate', text: `Gate ${entry.gateId} rejected; ${entry.target} goes back.` })
+        break
+      case EVENT.RUN_COMPLETED:
+        out.notify.push({ to: 'user', level: 'milestone', text: entry.summary ?? 'Run completed.' })
+        break
+      default:
+        break
+    }
+  }
+  return out
+}

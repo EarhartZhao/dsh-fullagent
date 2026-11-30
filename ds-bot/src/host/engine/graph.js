@@ -1,0 +1,280 @@
+// Pipeline definition parsing and graph validation. Pure: no IO, no clock.
+// A definition is validated whole before a run starts; a refused definition leaves no
+// half-built graph behind.
+import { fail } from './events.js'
+
+export const KINDS = Object.freeze(['work', 'review', 'gate'])
+export const DEFAULT_QUOTA = Object.freeze({ tasksPerAgent: 20, workersPerTask: 4, depth: 3, globalRunning: 8 })
+export const TASKS_MAX = 200
+export const DEFAULT_FORBIDDEN = 'no-upstream-mutation'
+
+// The five negative rules the engine knows. A pipeline may override a command, but a
+// rule used without any registry entry is a definition error, exactly like machine DoD.
+export const BUILTIN_FORBIDDEN = Object.freeze({
+  'no-secret': { cmd: 'node tools/forbid-secret.mjs {dir}', expectExit: 0, timeoutMs: 60000, onFail: 'diff contains a suspected secret' },
+  'no-new-high-risk-dep': { cmd: 'node tools/forbid-dep.mjs {dir}', expectExit: 0, timeoutMs: 60000, onFail: 'a new high-risk dependency was added' },
+  'no-lockfile-change': { cmd: 'node tools/forbid-lockfile.mjs {dir}', expectExit: 0, timeoutMs: 60000, onFail: 'lockfile changed without approval' },
+  'no-upstream-mutation': { cmd: 'node tools/forbid-upstream.mjs {dir} {needs}', expectExit: 0, timeoutMs: 60000, onFail: 'a signed upstream artifact hash changed' },
+  'no-write-outside-node': { cmd: 'node tools/forbid-outside.mjs {dir}', expectExit: 0, timeoutMs: 60000, onFail: 'a file was written outside the node directory' },
+})
+
+const slug = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
+const text = value => (value === undefined || value === null ? '' : String(value).trim())
+const list = value => (Array.isArray(value) ? value : value === undefined || value === null ? [] : [value])
+
+function cleanNames(value) {
+  const out = []
+  for (const item of list(value)) {
+    const name = text(item)
+    if (name === '') continue
+    if (!out.includes(name)) out.push(name)
+  }
+  return out
+}
+
+function cleanForbidden(value) {
+  const out = []
+  for (const item of list(value)) {
+    const rule = text(typeof item === 'string' ? item : item?.rule)
+    if (rule === '') continue
+    const entry = { rule }
+    if (item?.params !== undefined) entry.params = item.params
+    if (!out.some(other => other.rule === rule && JSON.stringify(other.params) === JSON.stringify(entry.params))) out.push(entry)
+  }
+  return out
+}
+
+// ask entries are { q, ifRejected }: a gate card without "what happens if I refuse"
+// invites blind approval, so it is a definition error, not a runtime warning.
+function cleanAsk(value, id) {
+  const out = []
+  for (const item of list(value)) {
+    const q = text(typeof item === 'string' ? item : item?.q)
+    if (q === '') continue
+    const ifRejected = text(item?.ifRejected)
+    if (ifRejected === '') fail('IllegalGraph', `Gate "${id}" has an ask without ifRejected: "${q}".`, { node: id, ask: q })
+    out.push({ q, ifRejected })
+  }
+  return out
+}
+
+// Ancestor closure over `needs`; also detects a cycle (a node reached while walking
+// itself). `nodes` is the normalized array.
+export function ancestorsOf(nodes, id) {
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  const memo = new Map()
+  const visiting = new Set()
+  const walk = (current) => {
+    if (memo.has(current)) return memo.get(current)
+    if (visiting.has(current)) fail('IllegalGraph', `The pipeline has a cycle through "${current}".`, { node: current })
+    visiting.add(current)
+    const set = new Set()
+    for (const need of byId.get(current)?.needs ?? []) {
+      set.add(need)
+      for (const far of walk(need)) set.add(far)
+    }
+    visiting.delete(current)
+    memo.set(current, set)
+    return set
+  }
+  for (const node of nodes) walk(node.id)
+  return memo.get(id) ?? new Set()
+}
+
+export function descendantsOf(nodes, id) {
+  const out = new Set()
+  let frontier = [id]
+  while (frontier.length > 0) {
+    const next = []
+    for (const parent of frontier) {
+      for (const node of nodes) {
+        if (node.id === id || out.has(node.id) || !node.needs.includes(parent)) continue
+        out.add(node.id)
+        next.push(node.id)
+      }
+    }
+    frontier = next
+  }
+  return [...out]
+}
+
+function validateRegistry(registry, field) {
+  if (registry === undefined) return {}
+  if (registry === null || typeof registry !== 'object' || Array.isArray(registry)) {
+    fail('IllegalGraph', `${field} must be an object.`, { field })
+  }
+  const out = {}
+  for (const [id, entry] of Object.entries(registry)) {
+    if (entry === null || typeof entry !== 'object') fail('IllegalGraph', `${field} "${id}" must be an object.`, { id })
+    const cmd = text(entry.cmd)
+    if (cmd === '') fail('IllegalGraph', `${field} "${id}" has no cmd.`, { id })
+    const expectExit = entry.expectExit === undefined ? 0 : Number(entry.expectExit)
+    if (!Number.isInteger(expectExit)) fail('IllegalGraph', `${field} "${id}" expectExit must be an integer.`, { id })
+    const timeoutMs = entry.timeoutMs === undefined ? 60000 : Number(entry.timeoutMs)
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) fail('IllegalGraph', `${field} "${id}" timeoutMs must be positive.`, { id })
+    out[id] = { cmd, expectExit, timeoutMs, ...(text(entry.onFail) !== '' ? { onFail: text(entry.onFail) } : {}) }
+  }
+  return out
+}
+
+export function parse(def) {
+  if (def === null || typeof def !== 'object' || Array.isArray(def)) {
+    fail('IllegalGraph', 'A pipeline definition must be an object.', { field: 'pipeline' })
+  }
+  const pipeline = text(def.pipeline ?? def.name)
+  if (pipeline === '') fail('IllegalGraph', 'The pipeline needs a name.', { field: 'pipeline' })
+  if (!Array.isArray(def.nodes) || def.nodes.length === 0) fail('IllegalGraph', 'The pipeline needs nodes.', { field: 'nodes' })
+  if (def.nodes.length > TASKS_MAX) fail('IllegalGraph', `At most ${TASKS_MAX} nodes.`, { field: 'nodes' })
+
+  const dodRegistry = validateRegistry(def.dodRegistry, 'dodRegistry')
+  const forbiddenRegistry = { ...BUILTIN_FORBIDDEN, ...validateRegistry(def.forbiddenRegistry, 'forbiddenRegistry') }
+  const quotaInput = def.quota ?? {}
+  const quota = {
+    tasksPerAgent: Number.isInteger(quotaInput.tasksPerAgent) ? quotaInput.tasksPerAgent : DEFAULT_QUOTA.tasksPerAgent,
+    workersPerTask: Number.isInteger(quotaInput.workersPerTask) ? quotaInput.workersPerTask : DEFAULT_QUOTA.workersPerTask,
+    depth: Number.isInteger(quotaInput.depth) ? quotaInput.depth : DEFAULT_QUOTA.depth,
+    globalRunning: Number.isInteger(quotaInput.globalRunning) ? quotaInput.globalRunning : DEFAULT_QUOTA.globalRunning,
+  }
+  const dialogInput = def.dialog ?? {}
+  const dialog = {
+    pairLimit: Number.isInteger(dialogInput.pairLimit) ? dialogInput.pairLimit : 20,
+    rootLimit: Number.isInteger(dialogInput.rootLimit) ? dialogInput.rootLimit : 6,
+    hopLimit: Number.isInteger(dialogInput.hopLimit) ? dialogInput.hopLimit : 8,
+    taskLimit: Number.isInteger(dialogInput.taskLimit) ? dialogInput.taskLimit : 60,
+  }
+
+  const nodes = []
+  const ids = new Set()
+  for (const [index, raw] of def.nodes.entries()) {
+    const n = index + 1
+    const id = text(raw?.id)
+    if (id === '' || !slug.test(id)) fail('IllegalGraph', `Node ${n} needs a slug id.`, { index: n })
+    if (ids.has(id)) fail('IllegalGraph', `Two nodes share the id "${id}".`, { node: id })
+    ids.add(id)
+    const kind = text(raw.kind ?? 'work')
+    if (!KINDS.includes(kind)) fail('IllegalGraph', `Node "${id}" has an unknown kind "${kind}".`, { node: id })
+    const owner = text(raw.owner)
+    if (kind !== 'gate' && owner === '') fail('IllegalGraph', `Node "${id}" needs an owner.`, { node: id })
+    if (kind === 'gate' && owner !== '') fail('IllegalGraph', `Gate "${id}" has no owner; only the user signs it.`, { node: id })
+    const needs = cleanNames(raw.needs, 'needs')
+    for (const need of needs) {
+      if (need === id) fail('IllegalGraph', `Node "${id}" needs itself.`, { node: id })
+    }
+    const dodRaw = raw.dod ?? {}
+    const machine = cleanNames(dodRaw.machine, 'dod.machine')
+    for (const check of machine) {
+      // file:<path> is the built-in "this artifact exists" check; everything else is a
+      // registered command. A bare name with no implementation is a definition error.
+      if (check.startsWith('file:')) {
+        if (check.slice(5).trim() === '') fail('IllegalGraph', `Node "${id}" has an empty file: DoD.`, { node: id })
+        continue
+      }
+      if (dodRegistry[check] === undefined) {
+        fail('DoDUnregistered', `Node "${id}" uses unregistered DoD "${check}". Register it under dodRegistry.`, { node: id, dod: check })
+      }
+    }
+    const checklist = cleanNames(raw.checklist, 'checklist')
+    const forbidden = cleanForbidden(dodRaw.forbidden)
+    // A work node always carries the upstream-mutation guard: a signed artifact that
+    // changed would otherwise keep a gate signature that no longer covers the content.
+    if (kind === 'work' && !forbidden.some(entry => entry.rule === DEFAULT_FORBIDDEN)) forbidden.push({ rule: DEFAULT_FORBIDDEN })
+    for (const entry of forbidden) {
+      if (forbiddenRegistry[entry.rule] === undefined) {
+        fail('ForbiddenUnregistered', `Node "${id}" uses unregistered forbidden rule "${entry.rule}". Register it under forbiddenRegistry.`, { node: id, rule: entry.rule })
+      }
+    }
+    const node = {
+      id,
+      kind,
+      owner,
+      mode: text(raw.mode ?? (kind === 'gate' ? 'gate' : 'worker')),
+      needs,
+      outputs: cleanNames(raw.outputs, 'outputs'),
+      dod: { machine, forbidden },
+      checklist,
+      ...(kind === 'review' ? { checklistFrom: text(raw.checklistFrom ?? 'pipeline') } : {}),
+      ...(kind === 'gate'
+        ? {
+            approver: text(raw.approver ?? 'human'),
+            binds: cleanNames(raw.binds, 'binds'),
+            rejectTargets: cleanNames(raw.rejectTargets, 'rejectTargets'),
+            ask: cleanAsk(raw.ask, id),
+          }
+        : {}),
+    }
+    if (kind === 'gate' && node.approver !== 'human') {
+      fail('IllegalGraph', `Gate "${id}" must be signed by a human.`, { node: id })
+    }
+    if (kind === 'review') {
+      if (node.checklistFrom !== 'pipeline') fail('IllegalGraph', `Review "${id}" must take its checklist from the pipeline.`, { node: id })
+      if (node.checklist.length === 0) fail('IllegalGraph', `Review "${id}" needs a checklist.`, { node: id })
+      if (node.outputs.length === 0) fail('IllegalGraph', `Review "${id}" needs a reviews/<node>.yaml output.`, { node: id })
+      for (const path of node.outputs) {
+        if (!path.startsWith('reviews/') || !path.endsWith('.yaml')) {
+          fail('IllegalGraph', `Review "${id}" output "${path}" must be a structured YAML under reviews/.`, { node: id, output: path })
+        }
+      }
+    }
+    nodes.push(node)
+  }
+
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  for (const node of nodes) {
+    for (const need of node.needs) {
+      if (!byId.has(need)) fail('IllegalGraph', `Node "${node.id}" needs "${need}", which is not in the pipeline.`, { node: node.id, need })
+    }
+  }
+  // Walk every node so a cycle anywhere is refused, not only one reachable from a root.
+  for (const node of nodes) ancestorsOf(nodes, node.id)
+
+  for (const node of nodes) {
+    if (node.kind === 'gate') {
+      for (const target of node.rejectTargets) {
+        if (!byId.has(target)) fail('IllegalGraph', `Gate "${node.id}" rejects "${target}", which is not in the pipeline.`, { node: node.id, target })
+        if (!ancestorsOf(nodes, node.id).has(target)) {
+          fail('IllegalGraph', `Gate "${node.id}" rejects "${target}", which is not upstream of it.`, { node: node.id, target })
+        }
+      }
+    }
+    if (node.kind === 'review') {
+      for (const need of node.needs) {
+        const upstream = byId.get(need)
+        if (upstream !== undefined && upstream.owner === node.owner) {
+          fail('IllegalGraph', `Review "${node.id}" cannot review "${need}" by its own owner ("${node.owner}").`, { node: node.id, need })
+        }
+      }
+    }
+  }
+
+  // One Bot cannot hold two active nodes at once unless one waits for the other.
+  const owners = new Map()
+  for (const node of nodes) {
+    if (node.kind === 'gate' || node.owner === '') continue
+    if (!owners.has(node.owner)) owners.set(node.owner, [])
+    owners.get(node.owner).push(node)
+  }
+  for (const [owner, held] of owners) {
+    for (let i = 0; i < held.length; i++) {
+      for (let j = i + 1; j < held.length; j++) {
+        const a = held[i]
+        const b = held[j]
+        const ordered = ancestorsOf(nodes, a.id).has(b.id) || ancestorsOf(nodes, b.id).has(a.id)
+        if (!ordered) {
+          fail('IllegalGraph', `${owner} would hold two active nodes at once: ${a.id} and ${b.id}. Make one need the other.`, { owner, nodes: [a.id, b.id] })
+        }
+      }
+    }
+  }
+
+  return {
+    pipeline,
+    version: Number.isInteger(def.version) ? def.version : 1,
+    policyVersion: def.policyVersion === undefined ? Number.isInteger(def.version) ? def.version : 1 : Number(def.policyVersion),
+    quota,
+    dialog,
+    dodRegistry,
+    forbiddenRegistry,
+    gates: nodes.filter(node => node.kind === 'gate').map(node => node.id),
+    nodes,
+  }
+}

@@ -27,6 +27,8 @@ export const EVENT = Object.freeze({
   QUOTA_RELEASED: 'quota.released',
   ATTENTION_RAISED: 'attention.raised',
   ATTENTION_ANSWERED: 'attention.answered',
+  USER_MESSAGE: 'user.message',
+  USER_DELIVERED: 'user.delivered',
   RECOVERY_TRUNCATED: 'recovery.truncated',
 })
 
