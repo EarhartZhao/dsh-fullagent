@@ -1,12 +1,15 @@
-# dsh-fullagent 技术设计 v1
+# dsh-fullagent 技术设计 v1.1
 
-**状态**：待评审　**读者**：实现者、评审者　**上游**：[ARCHITECTURE.md](ARCHITECTURE.md)、[SDLC-阶段与门禁-产品定义-v1.md](SDLC-阶段与门禁-产品定义-v1.md)、[DoD二分与面板-产品定义-v1.md](DoD二分与面板-产品定义-v1.md)
+**状态**：待拍板　**读者**：实现者、评审者
+**上游**：[ARCHITECTURE.md](ARCHITECTURE.md)、[SDLC-阶段与门禁-产品定义-v1.md](SDLC-阶段与门禁-产品定义-v1.md)、[DoD二分与面板-产品定义-v1.md](DoD二分与面板-产品定义-v1.md)
+
+**v1.1 修订依据**：可验证性评审（31 条规则 → ✅11 / ⚠️4 / ❌16）、host 对照核查（5 处漏点、驱动循环不可挂 turn 钩子）、DoD 与面板补丁（review 三校验、8 个 blockedReason、4 项 DoD 缺口）。
 
 ---
 
 ## 0. 一句话
 
-**工作流是一个群；角色 Agent 只派活；每个任务由一个 Task Agent 自己带着干；状态只有一个写者，靠事件日志重算。**
+**工作流是一个群；角色 Agent 只派活；每个任务由一个 Task Agent 自己带着干；状态只有一个写者，靠事件日志重算；进度靠事件泵推进，不靠轮询。**
 
 ---
 
@@ -16,242 +19,263 @@
 
 | # | 目标 | 验收方式 |
 |---|---|---|
-| G1 | 可动态加角色 Agent，像 DS-Bot 加 Bot | 加一个角色，不改代码，下个 Run 就能派活 |
-| G2 | 可建工作流，像 DS-Bot 建群 | 建一个群 + 一份定义，跑通一遍 |
-| G3 | 每个任务的对话由 Task Agent 拥有 | 人在群里补一句，落到该 Task Agent |
-| G4 | 子 agent 并行、可再拆 | 同一 Task 内 4 个 worker 并行；嵌套到 3 层 |
-| G5 | 关键节点必须人签，签的是工件 hash | 工件改了，旧签字自动失效 |
-| G6 | 完成与否由引擎判，不认 agent 自述 | 无工件的"完成"被拒 |
-| G7 | 单入口：只跟 Conductor 对话 | 用户消息不需要知道 run/节点/agent 的存在 |
-| G8 | 汇报不阻塞：通知发了不等回应 | 里程碑推送后流程继续 |
+| G1 | 可动态加角色 Agent | 加一个角色不改代码，下个 Run 能派活 |
+| G2 | 可建工作流 | 建群 + 定义，跑通一遍 |
+| G3 | 任务对话由 Task Agent 拥有 | 人在群里补一句，落到该 Task Agent |
+| G4 | 子 agent 并行、可再拆 | 同 Task 内 4 并行；M3 起嵌套三层 |
+| G5 | 关键节点人签，签的是工件 hash | 工件改了旧签字自动失效（**用例 ⑮ 必须绿**） |
+| G6 | 完成由引擎判，不认自述 | 无工件的"完成"被拒 |
+| G7 | 单入口 | 用户不需要知道 run/节点/agent |
+| G8 | 汇报不阻塞 | 通知发了不等回应，流程继续 |
 
-### 1.2 非目标（v1 明确不做）
+### 1.2 非目标（v1）
 
-- 多 Run 并行（v1 一次跑一个 Run，其余排队）
-- 跨机器分布式执行
-- 让 agent 自己定义 DoD 或自己决定放行 gate
-- 替代 DS-Bot 的原生群目标（二者选一，见 §12）
-- 支持非 DSH 的 agent runtime（但 core 不 import DSH，留了口子）
+- 多 Run 并行（**v1.1，见 M4**）
+- 跨机分布式
+- 让 agent 定义 DoD 或放行 gate
+- 替代 DS-Bot 原生群目标（二选一，见 §12.1）
+- 支持非 DSH runtime（core 不 import DSH 留口子）
 
 ---
 
 ## 2. 术语
 
-| 术语 | 含义 | 代码里叫什么 |
+| 术语 | 含义 | 代码名 |
 |---|---|---|
-| Conductor | 唯一入口 Bot，建 Run、播报、转干预 | `conductor` |
-| 角色 Agent | 长驻角色（产品/前端/…），只判断不干活 | `agent` |
-| Task Agent | 一个任务一个，管这条任务的对话与拆解 | `task` |
-| Worker | 真正干活的子 agent，可再拆 | `worker` |
-| Workflow | 群 + 流转规则 | `workflow` |
+| Conductor | 唯一入口，建 Run、播报、转干预 | `conductor` |
+| 角色 Agent | 长驻角色，只判断不干活 | `agent` |
+| Task Agent | 一任务一个，管对话与拆解 | `task` |
+| Worker | 真正干活，可再拆 | `worker` |
 | Run | 一次执行，一个群，一个目录 | `run` |
-| 节点 | 工作流里的一个步骤 | `node` |
+| 节点 | 工作流一步 | `node` |
 | 门禁 | 必须人签的节点 | `node.kind = gate` |
 | 工件 | 落盘产物 + sha256 | `artifact` |
-| DoD | 机器可验的完成条件 | `node.dod` |
-| 事件 | 只追加的事实记录 | `event` |
+| DoD | 机器可验的完成条件 | `dod` |
+| 事件 | 只追加的事实 | `event` |
+| 泵 | 消费 effects 的单飞循环 | `pump` |
+
+**模式术语（v1.1 修正）**：Task Agent 有两种模式，必须写清，否则 M1 与最终形态会打架。
+
+| 模式 | 谁干活 | 用在 |
+|---|---|---|
+| `manager` | 拆 worker，自己不写文件 | M3 起（嵌套可用后） |
+| `worker` | 自己干活，不拆 | M1–M2（嵌套被 DSH 硬禁） |
 
 ---
 
-## 3. 总体架构
+## 3. 架构
 
 ```
-用户 ──需求/干预──▶ Conductor ──▶ 工作流引擎 ──派 Task──▶ 角色 Agent
-  ▲                    │                │                      │
-  └────汇报/门禁卡─────┘                │                      ▼
-                                       │                 Task Agent
-                          Gate Service │                      │
-                          Artifact Index│                      ▼
-                                       └─────────────────  Worker ×N
-                                                    │
-                                                runs/<runId>/
+用户 ──需求/干预──▶ Conductor ──▶ 引擎 ──派 Task──▶ 角色 Agent
+  ▲                    │            │                   │
+  └──汇报/门禁卡───────┘            │                   ▼
+                                   │              Task Agent
+                      Gate Service │                   │
+                     Artifact Index│                   ▼
+                                   └────────────  Worker ×N
+                                              │
+                                          runs/<runId>/
 ```
 
-五层职责：
-
-| 层 | 组件 | 能做什么 | 明确不能做什么 |
+| 层 | 组件 | 能做 | 不能做 |
 |---|---|---|---|
-| 接入 | Conductor | 建 Run、播报、把干预转事件 | 技术判断、拆任务、写代码 |
-| 编排 | Engine | 图、状态、可流转集合、DoD 判定、配额 | IO、LLM、UI、派单 |
+| 接入 | Conductor | 建 Run、播报、转事件 | 技术判断、拆任务、写代码 |
+| 编排 | Engine | 图、状态、可流转集合、DoD、配额 | IO、LLM、UI、派单 |
 | 编排 | Gate Service | 校验 hash、记录签字、通知 | 决定该不该批 |
-| 编排 | Artifact Index | 路径、sha256、产出者 | 理解内容语义 |
+| 编排 | Artifact Index | 路径、sha256、产出者 | 理解内容 |
+| 编排 | **Pump** | 消费 effects、单飞、唤醒 | 判断语义 |
 | 运行时 | 角色/Task/Worker | 拆解、执行、验收、上报 | 改状态、跳步、代签 |
 | 产物 | runs/ | 工件事实 | —— |
 
-**核心边界**：engine core 不认识 DSH，adapter 不认识流程语义。换 runtime 只换 adapter。
+**边界**：core 不认识 DSH，adapter 不认识流程语义。
 
 ---
 
-## 4. 运行时模型
+## 4. 运行时
 
-### 4.1 三层
+### 4.1 三层与两种模式
 
 | 层 | 实例 | 职责 | 生命周期 |
 |---|---|---|---|
 | Manager | 角色 Agent | 接 Task、验收、决定流转 | 长驻，跨 Run 复用 |
-| Task | Task Agent（每任务一个） | 管对话、拆 worker、验收、横向协商、上报 | 随节点创建，随节点结束回收 |
-| Executor | Worker | 干活 | 随拆解创建，Task 结束即回收 |
+| Task | Task Agent | `manager` 模式：管对话、拆 worker、验收；`worker` 模式：自己干 | 随节点建，随节点结束回收 |
+| Executor | Worker | 干活 | 随拆解建，Task 结束回收 |
 
-> **v1 现实**：DSH 目前**硬禁止** task 内再开 task（`bot-tasks.js:357-358` 拒绝父会话是 task 的调用），三层里的第三层（Task→Worker）今天起不来。要支持必须改 host（见 §12.3）。**MVP 先按两层跑**（角色 Agent → Task Agent，Task Agent 自己干活），嵌套作为 v1.1，接口先留好。
+> **v1 现实**：DSH 硬禁 task 内再开 task（`bot-tasks.js:357-358`）。所以 **M1–M2 用 `worker` 模式**，M3 改 host 后切 `manager` 模式。模式是节点定义上的一个字段，不是两套代码。
 
 ### 4.2 配额
 
-三层各自计数，**另加一道全局门**：
-
-| 配额 | 默认 | 上限 | 说明 |
+| 配额 | 默认 | 上限 | 范围 |
 |---|---|---|---|
-| 角色 Agent 同时持有 Task | 20 | 30 | 每角色 |
-| 每个 Task 的 Worker | 4 | 8 | 每 Task |
-| 深度 | 3 | 4 | 角色 → Task → Worker → 孙 |
-| **全局同时 running 的模型轮次** | **待压测（初值 8–16）** | —— | 超出排队，不拒绝 |
-| 每 Run token 预算 | 按项目定 | —— | 超支熔断，暂停并上报 |
+| 角色 Agent 同时持有 Task `T` | 20 | 30 | 每角色 |
+| 每 Task 的 Worker `W` | 4 | 8 | 每 Task |
+| 深度 `D` | 3 | 4 | 角色 → Task → Worker → 孙 |
+| 全局同时调模型的轮次 | 8（压测后调） | —— | 全局，超出排队 |
+| 每 Run token 预算 | 按项目定 | —— | 超支熔断 |
 
-**为什么必须有全局门**：默认配额下理论并发会话数是 `6 × (1 + 20 + 80) = 606`（上限配置 1626）。DSH 自己没有任何按会话数排队的调度器，`startTask` 建完会话直接开跑。真正卡住的是模型供应商的并发/TPM，不是 DSH。所以全局门只能我们做，且必须做在 host 侧。
+**会话总数公式**（v1.1 修正：原文的 606/1626 只在特定假设下成立）：
 
-**排队语义**：超限不拒绝，进 `queued`，面板显示"配额排队 N"。
+```
+N = R × (1 + T + T·W + T·W·C)      // C = 每个 worker 再拆几个，深度 4 才需要
+depth 2: N = R × (1 + T)
+depth 3: N = R × (1 + T + T·W)
+```
 
-### 4.3 权限与沙箱（半硬隔离的真相）
+| 假设 | 结果 |
+|---|---|
+| R=6, T=20, W=4, depth 3 | **606** |
+| R=6, T=30, W=8, depth 3 | **1,626**（原文写"上限"，实为 depth-3 上限） |
+| R=6, T=30, W=8, C=4, depth 4 | **7,386** |
+| R=6, T=30, W=8, C=8, depth 4 | **13,146** |
 
-`task_start` 的真实继承情况（已核）：
+**所以：**① 1626 必须标 depth-3；② R 是可变的（G1 支持动态加角色），公式不能写死 6；③ 全局门按"同时调模型的轮次"计，不按会话数——大部分会话在等事件，不占模型。
+
+### 4.3 权限与沙箱
 
 | 项 | 是否隔离 | 依据 |
 |---|---|---|
 | 嵌套 task | 硬拒 | `bot-tasks.js:357-358` |
 | `task_*` 工具 | 硬拒 | `bot-tasks.js:1275` |
-| `ask_user` / `show_view` / `browser_handoff` / `schedule` | 硬拒 | `tools.js:933/982/1366` |
-| skill / MCP / packs | **全继承** | —— |
-| shell / 文件工具 | **全继承** | —— |
-| 权限预设 | **全继承** | `permissions.js:37-40`（`room.permission ?? bot.permission`） |
-| 路径 | 仅在显式传 `workdir` 时校验落在群目录内 | `bot-tasks.js:378-384` |
+| `ask_user`/`show_view`/`browser_handoff`/`schedule` | 硬拒 | `tools.js:933/982/1366` |
+| skill / MCP / packs | 全继承 | —— |
+| shell / 文件工具 | 全继承 | —— |
+| 权限预设 | 全继承 | `permissions.js:37-40` |
+| 路径 | 仅显式传 workdir 时校验 | `bot-tasks.js:378-384` |
 
-结论：**所谓"子 agent 只能缩小不能提权"目前是提示词自律，不是硬隔离。** 父是 `danger-full-access`，子就是 `danger-full-access`。
+**结论：所谓"只能缩小不能提权"是提示词自律，不是硬隔离。**
 
-**可做且不需要改 DSH 的半硬隔离**：
+**分版策略（v1.1 消除矛盾）**：
 
-1. 子 Session 目录设到允许的子目录
-2. `permissionPresets.set(sessionId, 'workspace-write')`（现成 `setPreset`）
-3. 工具白名单：`agent.ctx.tools.restrict({ deny })` + `ctx.tools.guard`
+| 版本 | 隔离手段 |
+|---|---|
+| **M1–M2** | 软隔离 + **产物端校验**：引擎只采信落在 `runs/<runId>/<node>/` 且登记到 `meta.json` 的工件；写到别处的产出不算数 |
+| **M3** | 半硬沙箱：`parts.js:2187 openTaskPart` 传子目录 + 子策略；`permissions.js` 加 per-task override；`tools.restrict/guard` 限制工具 |
 
-注意：`workspace-write` 是**写**沙箱，不是读隔离；memory 仍然共享。
-
-**MVP 折中**：承认软隔离，靠**产物端校验**兜底——引擎只认登记在 `meta.json` 且落在 `runs/<runId>/` 下的工件，子 agent 写到别处的产出不采信。v1.1 再上路径沙箱。
+注意 `workspace-write` 是**写**沙箱，读与 memory 仍共享。
 
 ### 4.4 会话与目录
 
-- 每个 Task Agent：一个 DSH Session + 一个目录 `runs/<runId>/<node>/`
-- 每个 Worker：一个 DSH Session（若嵌套开启）+ 自己子目录
-- Session 丢失不等于数据丢失：状态以事件为准（§5.4 重建）
+- Task Agent：一个 Session + `runs/<runId>/<node>/`
+- Worker：一个 Session + 子目录
+- Session 丢失 ≠ 数据丢失：状态以事件为准（§5.4）
 
 ---
 
-## 5. 状态模型（事件溯源）
+## 5. 状态（事件溯源）
 
-### 5.1 事件日志
+### 5.1 事件表（v1 全集，命名定稿）
 
-`runs/<runId>/events.jsonl`，只追加，一行一事件：
+**命名以本文档为准，测试代码按此改（字符串常量，改动很小）。**
 
-```json
-{"seq":1,"at":"...","kind":"run.created","by":"conductor","payload":{...}}
-{"seq":2,"at":"...","kind":"node.activated","by":"engine","payload":{"node":"S1"}}
-{"seq":3,"at":"...","kind":"task.spawned","by":"engine","payload":{"node":"S1","taskId":"t-3"}}
-{"seq":4,"at":"...","kind":"artifact.registered","by":"adapter","payload":{"node":"S1","path":"prd.md","sha256":"..."}}
-{"seq":5,"at":"...","kind":"task.reported","by":"task:t-3","payload":{"node":"S1","kind":"ready"}}
-{"seq":6,"at":"...","kind":"gate.signed","by":"human","payload":{"gate":"G1","bound":[...]}}
-```
-
-事件类型（v1 全集）：
-
-| kind | 由谁写 | 说明 |
+| kind | 写入方 | 说明 |
 |---|---|---|
-| `run.created` / `run.paused` / `run.completed` | conductor | 生命周期 |
-| `node.activated` / `node.rejected` / `node.stale` | engine | 节点状态 |
-| `task.spawned` / `task.reported` / `task.lost` | engine / task | 任务生命周期 |
-| `agent.lost` | adapter | 会话消失（不含重建语义） |
-| `rebuild` | engine | 重建动作本身，单独记账 |
-| `artifact.registered` / `artifact.changed` | adapter | 工件与 hash |
-| `gate.signed` / `gate.rejected` / `gate.reopened` | gate service | 签字 |
-| `dialog.sent` / `dialog.closed` | engine | 横向对话 |
-| `quota.blocked` | engine | 排队 |
+| `run.started` | conductor | 建 Run |
+| `run.paused` / `run.resumed` | conductor | 暂停/恢复 |
+| `run.completed` / `run.failed` | engine | 终态 |
+| `node.activated` | engine | 可派发 |
+| `node.completed` | engine | DoD 全过 |
+| `node.rejected` | engine | 非法上报（如 gate 被 pass），带 reason |
+| `node.stale` | engine | 上游变更 |
+| `task.spawned` | engine | 建 Task Agent |
+| `task.reported` | task | 带 kind / evidence / attention |
+| `task.lost` | adapter | 会话消失 |
+| `task.rebuilt` | engine | 重建动作（generation+1） |
+| `artifact.registered` | adapter | 工件 + sha256 |
+| `artifact.changed` | adapter | hash 变化 |
+| `gate.opened` | gate service | 待签 |
+| `gate.signed` | gate service | 签字 + bound |
+| `gate.rejected` | gate service | 驳回 + target + reason.code |
+| `gate.reopened` | gate service | hash 失配 |
+| `peer.message` | engine | 横向对话 |
+| `peer.closed` | engine | 对话结束（预算/达成） |
+| `quota.blocked` / `quota.released` | engine | 排队 |
+| `attention.raised` | task | 结构化提问 |
+| `attention.answered` | conductor | 人已答复 |
 
 ### 5.2 单写者
 
-**引擎是 `run.json` 的唯一写者。** agent 只能 `append(event)`，读永远读 snapshot。
+**引擎是 `run.json` 的唯一写者**；agent 只能 `append(event)`，读只读 snapshot。
 
-这不是风格问题，是测试证明的：20 个并发提交在"读-改-写"实现下丢了 19 条（`seq 2 !== 21`），预算被击穿（收 20 条、上限 6）。
+依据：20 并发在"读-改-写"实现下实测丢 19 条（`seq 2 !== 21`），预算被击穿（收 20 条、上限 6）。
 
 ### 5.3 三条红线
 
-1. **`snapshot(state) == replay(events)`**，任何时刻成立。
-2. **`append` 的「查重 → 查预算 → 分配 seq → 落盘」必须在一个不可 await 的临界区里**。最省事是同步写（`appendFileSync`）；一旦 `await appendFile` 再改内存，就复刻丢更新。
-3. **事件 id 去重也必须在这个临界区里**，不能"先查后写"。
+1. `snapshot(events) == replay(events)`，任何时刻成立
+2. `append` 的「查重 → 查预算 → 分配 seq → 落盘」必须在**不可 await 的临界区**（用 `appendFileSync`）；一旦 `await` 再改内存就复刻丢更新
+3. 事件 id 去重也在同一临界区内，不能先查后写
 
-派生字段（状态、计数、blockedReason）**只能来自事件 payload**，不能用派生时的 wall clock 或 session 句柄。
+派生字段只能来自事件 payload，不能用派生时的 wall clock 或 session 句柄。
 
 ### 5.4 重建
 
-Task Agent 的会话会因上下文满、崩溃、回收而消失。重建协议：
+1. adapter 检测 session 不存在 → `task.lost`
+2. 引擎发 `task.rebuilt`（`generation + 1`）
+3. adapter 起新 Session
+4. **补投未送达的 inbox**——只投未送达
 
-1. 触发：adapter 检测到 session 不存在（或 `agent.lost`）
-2. 引擎发 `rebuild` 事件，`generation + 1`
-3. 起新 Session，把 `snapshot` 渲染成上下文（不是重放全部事件）
-4. **补投未送达的 inbox 消息**——只投未送达的
+**顺序必须是「先起会话、再补投」**（v1.1 修正，原文未定）。反过来的话，会话起不来时消息已被标记送达，永久丢失。
 
-**红线**：`rebuild` 是写步骤，不是无副作用的重算。重复重建若重投已送达消息，人补的"改成 X"会被执行两遍。
+**两条红线**：
 
-**`rebuild` 不动 `workers` 配额**：只做 generation+1、换 session、补投。清零重算会变成"反复 rebuild 反复拿 worker"的洗白漏洞。
+- 重复重建若重投已送达消息，人补的"改成 X"会执行两遍
+- `task.rebuilt` **不动 workers 配额**（否则反复 rebuild 可反复拿 worker）
 
 ---
 
 ## 6. 引擎 core
 
-### 6.1 边界（硬要求）
+### 6.1 边界（硬要求，由用例 ⑮ 静态扫描保证）
 
 `src/host/engine/core.js`：
 
-- **不 import `@deepseek-ai/*`**
-- **不直接调用 `Date.now()` / `randomUUID()`**
-- **不读文件**
+- 不 import `@deepseek-ai/*`
+- 不直接调 `Date.now()` / `randomUUID()`
+- 不读文件
 
-`now` / `ids` / `journal` 全部注入。会话、文件 hash、群消息都在 adapter。core 只返回 **effects**（要发哪些消息、要开哪个 gate、要不要排队），adapter 去执行。
+`now` / `ids` / `journal` 注入。core 只返回 **effects**，adapter 执行。
 
-理由只有一个但足够：**20 并发只有在脱离 LLM 会话时才是确定性的**；写进 session 回调，大半用例不可测，进不了 CI。
+理由：20 并发只有在脱离 LLM 会话时才是确定性的。
 
-### 6.2 API
+### 6.2 API（纯函数，形态定稿）
 
 ```js
-parse(def)                       // 定义 → 校验过的图；环、悬空 needs、同 owner 无祖先关系 → 抛错
-start(def, {now, id})            // → 初始 events[]
-ready(snapshot)                  // → 可派发节点 id[]
-activate(snapshot, nodeId)       // → 事件
-report(snapshot, {nodeId, taskId, kind, evidence, artifacts, attention}) 
-sign(snapshot, {gateId, decision, note, rejectTarget, bound})  // core 只比对 hash，不计算
-rebuild(snapshot, {taskId})      // → 事件（generation+1、补投清单）
-dialog(snapshot, {from, to, path, text, budget})  // → 事件或 budgetExceeded
-snapshot(events)                 // → 状态
-replay(events)                   // 与 snapshot 必须等价
+parse(def)                                  // 定义 → 图；环/悬空 needs/同 owner 无祖先/DoD 未注册 → 抛错
+start(def, {now, id, policyVersion})        // → events[]
+ready(snapshot)                             // → nodeId[]
+activate(snapshot, nodeId)                  // → events[]
+report(snapshot, {nodeId, taskId, kind, evidence, artifacts, attention}) // → events[] | error
+sign(snapshot, {gateId, decision, note, rejectTarget, reasonCode, bound}) // core 只比对 hash
+rebuild(snapshot, {taskId})                 // → events[] + redeliver[]
+peer(snapshot, {from, to, path, text})      // → events[] | BudgetExceeded
+snapshot(events)                            // → state
+replay(events)                              // 与 snapshot 必须等价
 ```
+
+**形态定稿**：全部纯函数，入参 snapshot + 输入，出参 events。测试里的"有状态对象"版本要改。
 
 ### 6.3 effects
 
-core 不直接做事，只返回动作清单，由 adapter 翻译：
-
 ```js
-{ dispatch: [{taskId, node, agentId, brief}],
-  notify:   [{to:'user', level:'gate'|'incident'|'milestone', text}],
-  openGate: [{gateId, ask, binds}],
-  enqueue:  [{nodeId, reason:'quota'}],
-  requeue:  [{nodeId}] }
+{ dispatch:[{taskId, node, agentId, mode}],
+  notify:[{to:'user', level, text}],
+  openGate:[{gateId, ask, binds, ifRejected}],
+  enqueue:[{nodeId, reason}],
+  redeliver:[{taskId, messages}],
+  killSession:[{taskId}] }
 ```
 
 ### 6.4 错误模型
 
-| 错误 | 含义 | 处理 |
+| 错误 | 触发 | 处理 |
 |---|---|---|
-| `GateNotSignable` | agent 试图 pass gate | 拒绝 + `node.rejected` 审计 |
-| `IllegalTransition` | 目标不在可流转集合 | 拒绝 + 返回可选集合 |
-| `DoDNotMet` | 机器校验不过 | 拒绝流转，返回缺哪项 |
-| `BudgetExceeded` | 对话/配额/token 超限 | 升级给角色 Agent |
-| `StaleArtifact` | 签字绑定的 hash 变了 | gate 回 open，下游 stale |
+| `GateNotSignable` | agent 试图 pass gate | 拒 + `node.rejected` |
+| `IllegalTransition` | 目标不在可流转集合 | 拒 + 返回可选集合 |
+| `DoDNotMet` | 机器校验不过 | 拒 + 缺哪项 |
+| `DoDUnregistered` | `dod.machine` 里的 id 不在注册表 | **定义错误**，拒绝启动 |
+| `ArtifactClosureBroken` | `outputs` ≠ `meta.json.artifacts` | 拒 |
+| `ForbiddenHit` | 命中 `dod.forbidden` | 拒 + 命中项 |
+| `BudgetExceeded` | 对话/配额/token | 升级给角色 Agent |
+| `StaleArtifact` | 签字绑定 hash 变了 | gate 回 open，下游 stale |
 
 ---
 
@@ -259,92 +283,105 @@ core 不直接做事，只返回动作清单，由 adapter 翻译：
 
 ### 7.1 形态
 
-一份 YAML，落在 `<projectRoot>/.dsh/pipeline/<name>.yaml`，随代码进 git。
+YAML 落在 `<projectRoot>/.dsh/pipeline/<name>.yaml`，随代码进 git。
 
 ```yaml
 pipeline: product-full
 version: 1
-quota:
-  tasksPerAgent: 20      # 上限 30
-  workersPerTask: 4      # 上限 8
-  depth: 3               # 上限 4
+quota: { tasksPerAgent: 20, workersPerTask: 4, depth: 3 }
 gates: [G1, G2G3, G6, G7]
+dodRegistry:                       # v1.1 新增：DoD 条目必须注册
+  check-acceptance:
+    cmd: "node tools/check-acceptance.mjs {artifact}"
+    expectExit: 0
+    timeoutMs: 60000
+    onFail: "验收条目缺失或不可解析"
 nodes:
   - id: S1-product
     owner: 产品
     needs: [S0-intake]
+    mode: worker                   # M1-M2；M3 起可改 manager
     outputs: [prd.md, acceptance.yaml, scope.md]
     dod:
-      machine:
-        - cmd: "node tools/check-acceptance.mjs acceptance.yaml"
-        - file: prd.md
-        - assert: "acceptanceCount >= 1"
-
-  - id: S1-review-test          # 预审，不带 gate
+      machine: [check-acceptance, file:prd.md]
+      forbidden:
+        - rule: no-secret
+        - rule: no-new-high-risk-dep
+    policyVersion: 1               # DoD 版本化，run 创建时快照
+  - id: S1-review-test
     owner: 测试
     needs: [S1-product]
     kind: review
+    checklistFrom: pipeline        # 清单由定义给，不由 agent 想
+    checklist: [acceptance-parseable, error-states-covered, permission-defined]
     outputs: [reviews/S1-testable.md]
-    dod:
-      machine:
-        - file: reviews/S1-testable.md
-        - assert: "untestableItems != null"   # 必须给出"不可测条目"清单
-
   - id: S1-gate
     kind: gate
     needs: [S1-product, S1-review-test]
     approver: human
     binds: [prd.md, acceptance.yaml]
     rejectTargets: [S0-intake, S1-product]
-    ask: [范围对不对, 验收覆盖够不够, 明确不做什么]
+    ask:
+      - q: 范围对不对
+      - q: 验收覆盖够不够
+      - q: 明确不做什么
+        ifRejected: "不签 = S1 之后全部返工，已投入的 S2 设计作废"   # v1.1 必填
 ```
 
 ### 7.2 节点 kind
 
-| kind | owner | 产出 | 能否被 agent pass | 用途 |
+| kind | owner | 产出 | agent 能否 pass | 用途 |
 |---|---|---|---|---|
 | `work` | 有 | 是 | 能（DoD 全过） | 正常步骤 |
-| `review` | 有 | 是（评审意见） | 能 | 预审，给 gate 提供证据 |
+| `review` | 有 | 是 | 能（三校验全过） | 预审，给 gate 供证据 |
 | `gate` | **无** | 否 | **永远不能** | 人签 |
 
-### 7.3 DoD 只有一类：机器可验
+### 7.3 DoD（v1.1 补四项）
 
-产品结论（已采纳）：**不存在"human DoD"**。三类分流：
+**只有机器可验一类**，三类分流：能写成返回 0/1 的命令或 schema → `dod.machine`；机器验不了但决定投钱/上线 → `gate.ask`；都不是 → 删掉。
 
-1. **能写成返回 0/1 的命令或 schema 校验** → `dod.machine`
-2. **机器验不了、但决定要不要继续投钱/上线** → `gate.ask`，人签
-3. **两者都不是** → 删掉。那只是描述，不是验收
-
-反例与翻译示范：
-
-| 模糊说法 | 翻译成 |
-|---|---|
-| 验收覆盖完整 | 每条 acceptance 被至少一个测试节点引用，引用数=0 即失败 |
-| 关键路径没断点 | 每个 acceptance id 有界面映射，且图可达性通过 |
-| 剩余缺陷可接受 | 缺陷计数由机器出，人只看数字决定收不收 |
-
-**为什么不留 human DoD**：它一定会挂到预审节点上，而预审节点是 agent——结果变成 agent 替人做判断，人只是盖章。
-
-### 7.4 可流转集合
-
-```
-可流转集合 = 定义里的出边 ∪ 回退白名单（rejectTargets 的反向）
-```
-
-Task Agent 从中选一个并给理由，引擎校验后落盘。**跳步、越级、凭空新增节点一律非法。**
-
-### 7.5 四个硬门禁
-
-用四条判据推：① 不可逆或回滚成本高于返工；② 这一版定义后面全部工作的范围；③ 错误只能靠人发现；④ 有对外承诺。
-
-| 门禁 | 位置 | 判据命中 |
+| # | 补充 | 规则 |
 |---|---|---|
-| **G1** | PRD 之后 | ② 范围、④ 对客户的承诺 |
-| **G2+G3** | 设计+契约之后（合并一次） | ① 数据模型不可逆、② 契约定义实现范围 |
-| **G6** | 验证之后 | ③ 剩余缺陷可接受度只能人判、④ 上线承诺 |
-| **G7** | 发布之前 | ① 发布不可逆、④ 对外 |
+| 1 | **DoD 注册表** | `dod.machine` 的条目必须在 `dodRegistry` 里注册（cmd + expectExit + timeout + onFail）。只写名字没实现 = **定义错误**，拒绝启动，不许静默跳过 |
+| 2 | **负面清单 `dod.forbidden`** | 正向命令表达不了的：新增高危依赖、diff 含密钥、偷改 lockfile、写到允许目录外 |
+| 3 | **工件闭合** | `outputs` 必须与 `meta.json.artifacts` **完全相等**；多出未登记工件即失败（防"隐藏工件"绕开 DoD） |
+| 4 | **DoD 版本化** | DoD 与阈值进 `policyVersion`，run 创建时快照；改 DoD 不追改在跑的 run。`run.json` **现在就要留字段**，后加会动所有 payload |
 
-**G5（合并前）降为可选、默认关**：回滚一次 merge 很便宜，不满足 ①；代码质量靠 agent 评审 + CI 就够。
+### 7.4 review 节点三校验（v1.1 新增）
+
+缺一条即失败：
+
+| # | 校验 | 规则 |
+|---|---|---|
+| ① | **清单闭合** | checklist 由 pipeline 定义提供（`checklistFrom: pipeline`），agent 逐项给结论；少一项失败，不许出整体性结论 |
+| ② | **证据必填** | `pass` 必须带 `file:line` 或「命令 + exit code」；无证据的 pass 一律判失败 |
+| ③ | **独立性** | reviewer ≠ 被审节点 owner，自审直接拒 |
+
+**`review.passed` 只表示"清单跑完了"，不表示"没问题"。** 所以 fail 处置写死：
+
+- 第 1 轮 fail → 被审节点 `changes_requested`，自动返工
+- **连续 2 轮 fail → 升级为 `gate.ask`**，交给人裁
+
+不写这条，两个 agent 会互相踢到天亮。
+
+### 7.5 可流转集合
+
+```
+可流转集合 = 出边 ∪ 回退白名单
+```
+
+Task Agent 从中选一个并给理由，引擎校验后落盘。跳步、越级、凭空新增节点一律非法（用例 ⑧⑱）。
+
+### 7.6 四个硬门禁
+
+| 门禁 | 位置 | 判据 |
+|---|---|---|
+| G1 | PRD 之后 | 范围 + 对外承诺 |
+| G2+G3 | 设计+契约之后（合并） | 不可逆 + 定义实现范围 |
+| G6 | 验证之后 | 缺陷可接受度只能人判 |
+| G7 | 发布之前 | 不可逆 + 对外 |
+
+**G5 降为可选、默认关**：回滚一次 merge 便宜，不满足"不可逆"；代码质量靠评审 + CI。
 
 ---
 
@@ -352,34 +389,52 @@ Task Agent 从中选一个并给理由，引擎校验后落盘。**跳步、越�
 
 ### 8.1 签字与 hash
 
-1. gate 变 `open`（needs 全 passed）
-2. Gate Service 对 `binds` 里每个文件算 sha256
-3. 人签：写入 `{by, at, note, bound:[{path, sha256}]}`
-4. 之后再进这个 gate 或过门时重算，**hash 不一致 → gate 回 open，下游全部 stale**
+1. gate 变 open（needs 全过）
+2. Gate Service 对 `binds` 每个文件算 sha256
+3. 人签：`{by, at, note, bound:[{path, sha256}]}`
+4. 之后再进此 gate 或过门时重算；**hash 不一致 → gate 回 open，下游 stale**
 
-core 只比对 hash，不计算——计算在 adapter/校验脚本。
+core 只比对，不计算。
 
 ### 8.2 驳回
 
-- 只能从 `rejectTargets` 白名单里选，不许乱指
-- 选中目标及其传递后代 → `stale`，已签的 gate 清掉 decision
-- 必须带结构化理由 + 指向具体条目（acceptance id / 缺陷 id / 行号）
+- 只能从 `rejectTargets` 选
+- 目标及传递后代 → stale，清 decision
+- **必须带 `reason.code` + 指向具体条目**（v1.1 新增，见 §8.5）
 - "再改改"等于没驳回，拒收
 
 ### 8.3 gate 拒绝机器上报
 
-`task.reported` 和 `node.updated` 打到 gate 节点上必须被拒，并留 `node.rejected` 审计，状态不动。这条是 core 用例，不是 adapter 的事。
+`task.reported` / `node.updated` 打到 gate 节点上必须被拒，留 `node.rejected` 审计，状态不动（用例 ⑩㉔）。
 
-### 8.4 等待期间的工件变更
-
-gate 等人签可能等几天。期间上游工件被改：
+### 8.4 等待期间工件变更
 
 | 情况 | 处理 |
 |---|---|
-| 签之前被改 | 重算 hash，卡片上标注"工件已变更，请重新确认" |
-| 签之后被改 | gate 回 open，通知已签人"你签的那版被改了"，附 diff 摘要 |
+| 签之前被改 | 重算 hash，卡片标注"工件已变更，请重新确认" |
+| 签之后被改 | gate 回 open，通知签字人"你签的那版被改了" + diff 摘要 |
 
-**不允许静默沿用旧签字。**
+不允许静默沿用旧签字。为防"一直有人在改导致卡片永远变更"，**以 gate.opened 时刻的 hash 为基线，变更按批次合并通知**，不做逐次弹窗。
+
+### 8.5 `gate.ask` 必填「不批准的后果」（v1.1 新增）
+
+人不知道后果就没法签，只会点"通过"——这是门禁退化成盲批的最短路径，比多加几道门禁重要。
+
+`ask[].ifRejected` 必填，一句话说清"不签会怎样"（返工到哪、作废什么、延误多少）。
+
+### 8.6 驳回理由码 `reason.code`
+
+| code | 用在哪 |
+|---|---|
+| `scope` | 范围不对 |
+| `acceptance-missing` | 验收缺项 |
+| `design-conflict` | 设计与需求冲突 |
+| `contract-break` | 契约破坏性变更 |
+| `quality` | 质量不达标 |
+| `risk` | 风险不可接受 |
+| `wrong-target` | 选错了打回对象 |
+
+自由文本是**补充**，不是替代。
 
 ---
 
@@ -387,28 +442,28 @@ gate 等人签可能等几天。期间上游工件被改：
 
 ### 9.1 消息与因果链
 
-Task Agent 之间的对话**必须经引擎中转**，理由三个：限流、审计、防死循环。
+Task Agent 之间必须经引擎中转（限流、审计、防死循环）。
 
-每条对话带 `path`（因果链）：
+`path` 语义定稿：**task id 链**（不是消息 id）。
 
-- `path[0]` 是根消息 id
-- 逐段边必须在日志里真实存在
+- `path[0]` = 发起协商的 task
+- 逐段边必须在日志里**真实存在**
 - `path.at(-1) === from`
 - **只有 `to ∈ path` 才算环**；reply 不参与环判定
 
-> 只校验 `to ∈ path` 等于信任调用方——必须额外校验"这条链是真实边链"，否则伪造一条短 path 就能绕开环检测。
+> 只校验 `to ∈ path` 等于信任调用方，伪造一条短 path 就能绕开环检测；必须同时校验真实边链。
 
 ### 9.2 预算
 
 | 预算 | 默认 | 超限 |
 |---|---|---|
-| 单条对话链最大轮数 | 6 | 强制升级给角色 Agent |
-| 每对 Task 每日消息数 | 20 | 拒绝，提示走角色 Agent |
+| 单链最大轮数 | 6 | 升级角色 Agent |
+| 每对 Task 每日消息 | 20 | 拒绝，提示走角色 Agent |
 | 每 Task 每日对话总数 | 60 | 同上 |
 
 ### 9.3 升级
 
-`BudgetExceeded` 不是错误，是信号：两个 Task 谈不拢，交给角色 Agent 裁决；角色 Agent 也裁不了，上 Conductor，再上人（走 §11 的决定通道）。
+`BudgetExceeded` 是信号不是错误：两个 Task 谈不拢 → 角色 Agent 裁决 → 裁不了上 Conductor → 再上人（走 §11）。
 
 ---
 
@@ -420,28 +475,25 @@ Task Agent 之间的对话**必须经引擎中转**，理由三个：限流、�
 |---|---|---|
 | Worker | Task Agent | 重试 → 换拆法 → 上报 |
 | Task Agent | 角色 Agent | 重建 → 重派 → 换角色 → 上报 |
-| 角色 Agent | Conductor | 上报人（结构化 attention） |
+| 角色 Agent | Conductor | 上报人 |
 
-引擎只管配额和超时，不碰业务语义。
+引擎只管配额和超时。
 
-### 10.2 重试策略
+### 10.2 重试
 
 - 同一步骤最多 3 次，退避 30s / 2min / 10min
 - 3 次失败 → 换拆法（新 Task Agent）
-- 换拆法再失败 → 上报，附三次的错误摘要（不是日志）
-- 重试计入配额，不计入"失败次数"的语义以外的东西
+- 再失败 → 上报，附三次错误摘要（不是日志）
 
-### 10.3 卡死检测
-
-`task.lost` / `agent.lost` 与"卡死"不同：
+### 10.3 卡死与丢失
 
 | 现象 | 判定 | 动作 |
 |---|---|---|
-| session 不存在 | `agent.lost` | 重建 |
+| session 不存在 | `task.lost` | 重建 |
 | 有 session 但 N 分钟无事件 | 卡死 | 上报 + 面板转红 |
-| 有 session 正在跑长命令 | 正常 | 不打扰（后台任务有时限） |
+| 正在跑长命令 | 正常 | 不打扰 |
 
-后台工作单轮上限定为 30 分钟（对齐 superagent）；超时杀作业并记为 `blocked`。
+后台工作单轮上限 30 分钟（对齐 superagent），超时杀作业记 `blocked`。
 
 ---
 
@@ -449,193 +501,257 @@ Task Agent 之间的对话**必须经引擎中转**，理由三个：限流、�
 
 ### 11.1 三个通道
 
-| 通道 | 会响 | 触发条件 | 出口 |
+| 通道 | 会响 | 触发 | 出口 |
 |---|---|---|---|
-| **打断** | 是 | 门禁到点 / 事故 / 需要决定或授权 | 主 agent 会话 |
-| **汇报** | 否 | 里程碑完成、结果可评审 | 主 agent 会话，不需要回应 |
-| **面板** | 否 | 一切状态 | 工作流视图 |
+| 打断 | 是 | 门禁 / 事故 / 需要决定或授权 | 主 agent 会话 |
+| 汇报 | 否 | 里程碑、结果可评审 | 主 agent 会话，不需回应 |
+| 面板 | 否 | 一切状态 | 工作流视图 |
 
-用户结论：**汇报不阻塞**——发了不等回应，流程照跑。阻塞入口只有门禁。
+**汇报不阻塞**：发了不等回应，流程照跑。
 
-### 11.2 每条消息的规矩
+### 11.2 每条消息
 
-1. **删掉检验**：删掉这一句，人还能不能理解结果、做该做的动作？不能就删。
-2. **100 词上限**（含链接）。
-3. **有没有可做的动作**？没有就进面板，不单独发。
-4. **两段式**：受理时一句"在改 X"（≤20 字），完成时一句结果 + 链接；中间沉默。
-5. **送达即事实**：排队不等于送达，记 `{delivered_at, retried}`。
+1. 删掉检验：删掉这句，人还能不能理解结果、做该做的动作
+2. 100 词上限（含链接）
+3. 没有可做的动作 → 进面板
+4. 两段式：受理"在改 X"（≤20 字）→ 结果 + 链接；中间沉默
+5. 送达即事实：记 `{delivered_at, retried}`
 
-### 11.3 面板
+### 11.3 `blockedReason` 八个枚举（v1.1 定稿）
 
-**首屏硬约束：≤5 行。**
+| 枚举 | 含义 | 谁造成 |
+|---|---|---|
+| `human_gate` | 等人签 | gate |
+| `human_decision` | 等人做决定/授权 | task / conductor |
+| `upstream` | 上游未完成 | 依赖 |
+| `failed` | 执行失败待处置 | task |
+| `blocked_external` | 外部阻塞，自救不了 | 外部 |
+| `quota` | 配额排队 | 引擎 |
+| `stalled` | 超时无进展 | 任务本身 |
+| `running` | 正常在跑 | —— |
+
+`done` / `stale` **不进枚举**，只进计数。枚举由引擎从事件重算，agent 不许自报。
+
+**分组映射：**
+
+| 面板组 | 枚举 |
+|---|---|
+| 1 等你处理 | `human_gate` + `human_decision` |
+| 2 失败待处置 | `failed` + `blocked_external` |
+| 3 上游卡住（只显根因） | `upstream` |
+| 4 配额排队 | `quota` |
+| 5 超时无进展 | `stalled` |
+| 只出数字 | `running` |
+
+### 11.4 面板
+
+首屏 ≤5 行：
 
 ```
-等你签 2 · 卡住 3 · 配额排队 1 · 在跑 9 · 预算 41%
+等你处理 2 · 卡住 3 · 配额排队 1 · 在跑 9 · 预算 41%
 ```
 
-顺序按人能处理的速度：等你签 → 失败待处置 → 上游卡住（折叠）→ 配额排队 → 超时无进展。"正常在跑"只出数字，不占行。
+- 同一根因不单列，折成"挡了 4 个"
+- "等你处理"按 **等待时长 × 下游节点数** 排序
+- 颜色三档：红 / 黄 / 灰
 
-- **`blockedReason` 是枚举，由引擎从事件重算**，agent 不许自报
-- 同一根因的节点**不单列**，折成一行"挡了 4 个"，点开看名单
-- "等你签"按 **等待时长 × 下游节点数** 排序
-- 颜色三档：红（要你动手）/ 黄（要关注）/ 灰（正常）
-
-**验收方法**：拿真实 20-Task run 做闭眼测试——打开 5 秒内能说出"现在只有 G3 卡着，签了它 4 个节点会起来"，否则是折叠规则错了，不是 UI 问题。
+**验收**：20-Task run 闭眼测试，5 秒内说出"只有 G3 卡着，签了它 4 个节点会起来"。
 
 ---
 
 ## 12. 与 DS-Bot 集成
 
-### 12.1 房间归属：两条路，选 A
+### 12.1 房间归属：方案 A
 
-`goalDrive` 只在 `room.goal.status === 'active'` 时有动作，不会凭空运行；冲突不是函数，是**一个房间只能有一个驱动者**。四个咬合点：
+`goalDrive` 只在 `room.goal.status === 'active'` 时有动作；冲突不是函数，是**一个房间只能有一个驱动者**。四个咬合点：群 prompt 注入（`groups.js:883`）、每轮与 turn 结束的 `goalDrive`/`goalSettled`（`groups.js:1899`、`turns.js:1014/1141/1564`）、goal relay 与引擎派工共用 room 队列、UI 只有一个 `room.goal` 槽（`client/header.js:105`、`details-drawer.js:210`）。
 
-1. 群 prompt 注入（`groups.js:883`）
-2. 每轮 + 每次 turn 结束都调 `goalDrive` / `goalSettled`（`groups.js:1899`、`turns.js:1014/1141/1564`）
-3. goal relay 和引擎派工共用同一个 room Session 队列
-4. UI 只有一个 `room.goal` 槽（`client/header.js:105`、`details-drawer.js:210`）
+**选 A**：`room.goal` 扩成引擎的物化视图，复用 `goal-control` 的签字与面板。**配套两件事必须同时做**：
 
-| 方案 | 做法 | 代价 | 结论 |
-|---|---|---|---|
-| **A（推荐）** | `room.goal` 扩成引擎的物化视图，复用 `goal-control` 的签字与面板；禁用 agent 的 `group_goal`，保证 host 唯一写者 | 要改 goals.js 的数据结构 | 签字 UI 和面板白拿 |
-| B | 工作流房间禁原生 goal，引擎自建 run.json、面板、驱动器 | 两套状态机、两套 UI、两个签字入口 | 不推荐 |
+- `tools.js` 的 guard 里按房间禁掉 `group_goal`（否则 agent 仍能改物化视图）
+- `channel.js` 的 `goal-control` 改成**发事件**，不再直接改 `room.goal`
 
-**不能两套都开**：`post.goal` 失效判定（`groups.js:1751`）和 `goalRevision` 会抢同一条队列。
+不做这两条，方案 A 就退化成双写。
 
-### 12.2 需要改的 host 点（不是配置，是代码）
+### 12.2 驱动循环：单飞泵（v1.1 新增，原文档缺失）
+
+**不能挂在 turn 钩子上做主驱动。** 现有 turn 钩子只覆盖 `groupOwners`（`turns.js:1564`），Task Session 是 `chatOwners`，收不到；`groups.js:1899` 只在群 round 结束时跑，Task 在后台跑完不产生 round。挂在 turn 上，任务完成了引擎也不知道。
+
+**结构：事件驱动 + 一个泵。**
+
+```
+append(event) ──┐
+onTaskEvent   ──┼──▶ pump() 单飞 ──▶ 执行 effects ──▶ 若产生新 events 再 pump
+load          ──┤
+timer(deadline)─┘
+```
+
+| 触发 | 说明 |
+|---|---|
+| `append` 完成 | 同进程内直接 pump |
+| `rt.onTaskEvent` | `task.completed/failed/interrupted/stopped`（`bot-tasks.js:68-86`），带 taskId/sessionId/summary |
+| `load` | 恢复：`reconcileTasksAfterRestart` 后 pump 一次 |
+| timer | **只做到期类**：门禁超时、重试退避、卡死检测、排队超时。单个 unref `setTimeout` 到最近 deadline，不要 1s 轮询 |
+
+**`pump()` 三条要求：**
+
+1. **单飞**：同一 run 多个 wake 只跑一个循环，其余合并
+2. **可重入合并**：effects 执行完再进下一轮，直到没有新 effects
+3. **不放进 `goalDrive`，不与 `goalSettled` 复用**——那会把引擎重新绑回 `goals.js`
+
+群 round 结束可以额外 `wake()`，但只能作**补充**。冷启动、排队释放、门禁等签这三种情况，靠 round 信号会全部停住。
+
+### 12.3 要改的 host 点（v1.1 修订，11 条）
 
 | # | 位置 | 改什么 | 为什么 |
 |---|---|---|---|
-| 1 | `bot-tasks.js:357-358` | 放开"父是 task"的守卫，传 `depth` / `parentTaskId` | 三层嵌套今天被硬禁 |
-| 2 | `bot-tasks.js:1275` | 嵌套时允许受限的 `task_*` | 否则 Task 无法拆 Worker |
-| 3 | `bot-tasks.js` | 子 agent 加全局配额与排队 | 目前无任何并发上限 |
-| 4 | `permissions.js` | 子会话改 `workspace-write` + 目录限定 | 现在全继承父权限 |
-| 5 | `goals.js` | 采用方案 A 时：`goal` 结构与引擎对齐 | 避免两套状态机 |
-| 6 | `tools.js` | 子 agent 工具白名单走 `restrict/guard` | 目前只靠 prompt |
+| 1 | `bot-tasks.js:357-358` | 放开"父是 task"的守卫 | 三层嵌套今天被硬禁 |
+| 2 | `bot-tasks.js` startTask | 从 `rt.taskBySession(parentSessionId)` 继承 `roomId`/`workDir`/`permission`/mandate；`depth` **由 host 从父任务推导** | task session 的 `groupOwner` 是 undefined，不继承就会丢掉群的 room 与权限，退回 Bot 自己的目录 |
+| 3 | `bot-tasks.js:1263-1265` | `callerScopeOf` 支持 task session | 现在对 task 直接返回 undefined，`task_send/stop/list` 全废 |
+| 4 | `bot-tasks.js:1275` | `rejectIfTask` 条件放开 | 同上 |
+| 5 | `openTaskPart` 之前 | 配额排队 | 建完 Session 再排就已经付了 fork 成本 |
+| 6 | `parts.js:2187 openTaskPart` | 传子目录 + 子策略（在 `applyPermission` 前生效） | 只改 `permissions.js` 一处不够 |
+| 7 | `permissions.js` | 新增 per-task override（`setPreset` 现在是模块内部函数） | 子会话默认全继承父权限 |
+| 8 | `tools.js` guard | 按房间禁 `group_goal`；子 agent 工具白名单走 `restrict/guard` | 方案 A 的前提 + 软隔离兜底 |
+| 9 | `channel.js:545 goal-control` | 改为发事件，不直接改 `room.goal` | 否则双写 |
+| 10 | 新增 `rt.engines` | engine 实例 + `run↔room↔taskId` 映射的生命周期：load 恢复、room 删除清理、多 run 隔离 | 现在没有归属 |
+| 11 | 新增 adapter 接 `rt.onTaskEvent` + `reconcileTasksAfterRestart` | 任务完成/失败/中断的入口，重启恢复 | 没有它"谁调 report"没有答案 |
 
-### 12.3 adapter 职责
+`turns.js` **不改**——明确不作为驱动入口。
+
+### 12.4 adapter 职责
 
 | 职责 | 说明 |
 |---|---|
-| 派单 | 把 `effects.dispatch` 翻译成群消息 / 建 Session |
-| 收报 | 把 Task Agent 的报告翻译成 `task.reported` 事件 |
-| 算 hash | 工件落盘后算 sha256，发 `artifact.registered` |
-| 渲染 | 把 `snapshot` 渲染成面板与门禁卡 |
+| 派单 | effects.dispatch → 群消息 / `startTask` |
+| 收报 | `onTaskEvent` → `task.reported` |
+| 算 hash | **固定在 `task.completed` 时**读 `meta.json` + 算 sha256 → `artifact.registered`；签字时复核一次。**不上 fs.watch** |
+| 渲染 | snapshot → 面板 / 门禁卡 |
 | 投递 | 推送、送达确认、重试 |
-| 检测丢失 | session 消失时发 `agent.lost` |
+| 检测丢失 | session 不存在 → `task.lost` |
+| 驱动 | 持有单飞 pump |
 
-adapter **不判断流程语义**，也不修改状态。
+### 12.5 seam 测试
 
-### 12.4 seam 测试
-
-只保留**一条** DS-Bot 边界的 seam 测试：`goal-control` → adapter 事件。其余全部下沉到 `test/engine/`，用 `node --test` 直接跑，不加载 harness。
-
-> 不要在 `group_goal` 和引擎各留一套用例——两套实现必然漂移。
+只保留一条 `goal-control → adapter` 的边界测试。其余全部下沉 `test/engine/`。不要在 `group_goal` 和引擎各留一套——两套实现必然漂移。
 
 ---
 
 ## 13. 成本模型
 
-### 13.1 会话数
+### 13.1 会话数与 token（v1.1 补量级）
 
-默认配额下理论并发：`6 角色 × (1 + 20 Task + 80 Worker) = 606` 个会话；全开上限 1626。
+| 场景 | 会话数 | 每会话 token | 单波合计 |
+|---|---|---|---|
+| 摘要渲染（目标形态） | 606 | 2–4k | **1.2–2.4M** |
+| 现状 fork（父历史全带） | 606 | ~20k | **12.1M** |
+| fork + 长报告 | 606 | ~100k | **60M** |
 
-### 13.2 token 放大
+**差 25–50 倍。** 这是"摘要渲染替代 fork"的量化理由——不是优化，是能不能跑得起的差别。
 
-`startTask` 默认走 `sessionController.fork`（`parts.js:2196`），**父会话完整历史会带进子会话**。子会话数一多，token 随会话数近似线性放大——这是比会话数更贵的一项。
+### 13.2 摘要渲染要写什么
 
-**对策**：Task Agent 的初始上下文不用 fork，改用 `snapshot` 渲染的摘要（节点目标、上游工件清单、DoD、可流转集合）。实验证明不了收益之前，先用摘要。
+Task Agent 的初始上下文只含：节点目标、上游工件清单（路径 + 一句话）、DoD 条目、可流转集合、最近 3 条相关事件。**不含**父会话历史、不含其他节点的对话。
 
 ### 13.3 控制手段
 
 | 手段 | 作用点 | 效果 |
 |---|---|---|
-| 全局轮次门（8–16） | 引擎调度 | 压住峰值并发 |
+| 全局轮次门（8 起） | 引擎调度 | 压峰值 |
 | 每 Run token 预算 + 熔断 | 引擎 | 超支暂停并上报 |
-| 摘要渲染替代 fork | adapter | 大幅降低单会话 token |
-| rebuild 不重放 | 引擎 | 避免重建时的二次放大 |
-| 对话预算（§9.2） | 引擎 | 防 agent 之间无穷聊 |
+| 摘要渲染替代 fork | adapter | 25–50 倍 |
+| `task.rebuilt` 不重放 | 引擎 | 避免二次放大 |
+| 对话预算（§9.2） | 引擎 | 防无穷聊 |
 
 ---
 
-## 14. 验收标准
+## 14. 验收
 
-### 14.1 引擎契约（14 条）
+### 14.1 用例清单（25 条）
 
-`test/engine/engine.contract.test.js`，`node --test` 直接跑，不加载 harness。
+**覆盖表必须由测试文件生成，不许手写。** v1.1 之前 §14.1 的表与测试文件不是同一份（表里 ⑧⑨⑩⑪ 没有实现，文件里 ②④⑤⑥⑦ 不在表里），这是流程错误，不是笔误。
 
-| # | 覆盖 |
-|---|---|
-| ① | 单写者：`snapshot == replay` |
-| ② | 20 并发提交不丢更新（`seq` 连续） |
-| ③ | 预算在并发下不被击穿 |
-| ④ | rebuild 只投未送达 |
-| ⑤ | rebuild 不改 workers |
-| ⑥ | 环检测：真实链成环才判环 |
-| ⑦ | 扇出不误判（A→B、A→C、B→C） |
-| ⑧ | 非法跳步被拒 |
-| ⑨ | DoD 不过不能流转 |
-| ⑩ | gate 拒绝 pass |
-| ⑪ | stale 按边传播 |
-| ⑫ | 并发对话按 pair 计数 |
-| ⑬ | 伪造短 `path` 绕环被拒 |
-| ⑭ | gate 拒绝机器上报并留 `node.rejected` |
+| 组 | 编号 | 覆盖 |
+|---|---|---|
+| 状态与并发 | ①②③⑫ | 单写者、20 并发不丢、预算不击穿、并发对话按 pair 计数 |
+| 重建 | ④⑤⑥⑦ | 只投未送达、不动 workers、lost、重建身份 |
+| 图与流转 | ⑧⑨⑩⑪⑱ | 非法跳步、DoD 不过、gate 拒 pass、stale 传播、非法图 |
+| 越权 | ⑬⑭㉔ | 伪造短 path、gate 拒机器上报、非法流转 |
+| **工件与门禁** | **⑮⑯⑰** | **hash 签字/过门重算、hash 失效重开、工件闭合**（原文一条没有） |
+| **DoD** | **⑲⑳㉑** | 注册表缺失即启动失败、forbidden 命中、review 三校验 |
+| **重建窗口** | **㉒㉓** | 重建期间到达的消息、重复重建不重投 |
+| core 边界 | ⑮前置 | 静态扫描：不 import DSH、不调 now/uuid、不读文件 |
+| 对话 | ㉕ | 预算、升级 |
 
-### 14.2 反向自检
+### 14.2 反向自检（白名单固定）
 
-把引擎换成"读-改-写"的朴素实现，**必须红**。当前结果：朴素实现 10 红 / 4 绿，说明断言有牙。
+把引擎换成"读-改-写"朴素实现：
 
-### 14.3 seam 测试
+- **允许绿**：②⑥⑦⑧
+- **必须红**：①③④⑤⑨⑩⑪⑫⑬⑭⑮–㉕
 
-`goal-control → adapter` 一条，只验边界翻译，不重复引擎语义。
+不固定名单，换一版 buggy 实现凑出别的绿也算通过。
+
+### 14.3 集成验收（补足）
+
+| # | 链路 | 断言 |
+|---|---|---|
+| I1 | 引擎 → 门禁卡 → 用户 | 卡片含 ask + ifRejected + hash 前 12 位 |
+| I2 | 用户签字 → Gate Service → 事件 | 事件带 bound，状态转 passed |
+| I3 | 工件改动 → 重算 → 重开 | 已签 gate 回 open，下游 stale，通知签字人 |
+| I4 | 任务完成 → `onTaskEvent` → `task.reported` | 一条 seam 测试 |
+| I5 | 重启 → `rt.engines` 恢复 → pump | 状态与重启前一致 |
 
 ### 14.4 端到端
 
-拿一个真实小项目跑 S0→S7：至少一次门禁驳回、一次工件被改导致签字失效、一次 Task Agent 会话被杀后重建。
+一个真实小项目跑 S0→S7：至少一次门禁驳回、一次工件被改导致签字失效、一次 Task Agent 被杀后重建。
 
 ### 14.5 面板
 
-20-Task run 闭眼测试（§11.3）。
+20-Task run 闭眼测试（§11.4）。
 
 ---
 
 ## 15. 里程碑
 
-| 阶段 | 内容 | 出口条件 |
+| 阶段 | 内容 | 出口 |
 |---|---|---|
-| **M0** | engine core：事件、图、状态、配额、对话 | 14 条契约全绿 |
-| **M1** | adapter + 单 Run 两层跑通（角色 → Task，Task 自己干活） | 一个真实任务跑完，状态可回放 |
-| **M2** | 门禁 + hash + 面板 | 四个硬门禁可签、可驳、可回滚 |
-| **M3** | 嵌套（Task → Worker）+ 权限沙箱 | 改 host 五处，嵌套三层跑通 |
-| **M4** | 多 Run 排队、对话预算调优 | 两个 Run 同时排队不互相饿死 |
+| **M0** | core：事件、图、状态、配额、对话、DoD 注册表 | ⑮–㉑ 先写成红，再全绿；core 边界静态扫描通过 |
+| **M1** | adapter + 单 Run 两层（`worker` 模式） | 一个真实任务跑完，`snapshot == replay`，I4 绿 |
+| **M2** | 门禁 + hash + 面板 | 四门禁可签/驳/回滚，I1–I3 绿 |
+| **M3** | 嵌套（`manager` 模式）+ 沙箱 | 改 host 11 条，三层跑通 |
+| **M4** | 多 Run 排队、对话预算调优（v1.1） | 两个 Run 排队不互相饿死 |
 
-M1 之前不改 `goals.js`（除方案 A 的只读适配）。
+M1 前不改 `goals.js`（除方案 A 的只读适配）。
 
 ---
 
-## 16. 风险登记
+## 16. 风险
 
 | # | 风险 | 影响 | 缓解 |
 |---|---|---|---|
-| R1 | 三层嵌套被 DSH 硬禁 | 高 | M3 改 host；MVP 用两层 |
-| R2 | 子 agent 权限是软隔离 | 中 | 产物端校验兜底；M3 加沙箱 |
-| R3 | 606 会话的 token 成本 | 高 | 全局门 + 预算熔断 + 摘要渲染 |
-| R4 | 方案 A 要动 goals.js | 中 | 先只读适配，写操作仍归 host |
-| R5 | 上下文 fork 放大 | 高 | 摘要渲染替代 fork |
-| R6 | DSH 升级破坏 hook 点 | 中 | 锁版本，改点集中登记在 §12.2 |
-| R7 | gate 长期无人签，流程僵死 | 中 | 超时提醒 + 可暂停不阻塞其他分支 |
+| R1 | 三层嵌套被硬禁 | 高 | M3 改 host；M1–M2 用 `worker` 模式 |
+| R2 | 子 agent 权限软隔离 | 中 | 产物端校验兜底；M3 沙箱 |
+| R3 | 606 会话 token 成本 | 高 | 全局门 + 预算熔断 + 摘要渲染 |
+| R4 | 方案 A 动 `goals.js` | 中 | 先只读适配；guard 禁 `group_goal` |
+| R5 | fork 放大 25–50 倍 | 高 | §13.1 已量化，M1 前必须改 |
+| R6 | DSH 升级破坏 hook | 中 | 锁版本；改点集中登记 §12.3 |
+| R7 | 门禁长期无人签 | 中 | 超时提醒；可暂停不阻塞其他分支 |
+| R8 | 覆盖表与测试漂移 | 中 | 覆盖表由测试生成 |
+| R9 | 事件命名/API 形态二义 | 中 | §5.1、§6.2 已定稿，测试按此改 |
 
 ---
 
 ## 17. 待拍板
 
-| # | 问题 | 选项 | 建议 |
-|---|---|---|---|
-| 1 | 房间归属 | A（room.goal 作物化视图）/ B（禁原生 goal） | **A**，签字 UI 和面板白拿 |
-| 2 | 全局门初值 | 8 / 12 / 16 | 先 8，压测后调 |
-| 3 | G5 合并前门禁 | 必需 / 可选默认关 | **可选默认关** |
-| 4 | MVP 是否接受两层 | 接受嵌套延后 / 等 M3 一起上 | **接受延后** |
-| 5 | 路径深度 | 3 / 4 | 默认 3，配置可到 4 |
+| # | 问题 | 建议 |
+|---|---|---|
+| 1 | 房间归属 A / B | **A** |
+| 2 | 全局轮次门初值 8 / 12 / 16 | 先 8，压测后调 |
+| 3 | G5 是否可选默认关 | **可选默认关** |
+| 4 | MVP 是否接受两层 | **接受**（嵌套进 M3） |
+| 5 | 深度默认 3 / 4 | 3，上限 4 |
+| 6 | 事件命名以文档为准、测试改名 | **是**（改动是字符串常量） |
+| 7 | `path` 用 task id 链 | **是** |
 
 ---
 
@@ -643,14 +759,15 @@ M1 之前不改 `goals.js`（除方案 A 的只读适配）。
 
 ```
 ds-bot/src/host/engine/
-  core.js        // 纯函数：图、状态、配额、对话、DoD
-  graph.js       // 解析与校验
-  events.js      // 事件类型与 seq 分配（同步临界区）
-  gates.js       // 签字、hash 比对、stale 传播
-  dialog.js      // path 校验、预算、环检测
-  quota.js       // 三层配额 + 全局门
-ds-bot/src/host/engine-adapter.js   // effects → 群消息 / Session / 面板
-ds-bot/test/engine/                 // 14 条契约 + seam
-.dsh/pipeline/<name>.yaml           // 工作流定义
-runs/<runId>/                       // 事件、工件、meta.json
+  core.js       // 纯函数：图、状态、配额、对话、DoD
+  graph.js      // 解析 + 校验（环、悬空、DoD 注册、同 owner 祖先）
+  events.js     // 事件类型 + seq 分配（同步临界区）
+  gates.js      // 签字、hash 比对、stale 传播
+  dialog.js     // path 校验、预算、环检测
+  quota.js      // 三层配额 + 全局门
+  pump.js       // 单飞泵：消费 effects、deadline 定时器
+ds-bot/src/host/engine-adapter.js  // effects → 群消息 / startTask / 面板 / onTaskEvent
+ds-bot/test/engine/                // 25 条用例 + 覆盖表生成
+.dsh/pipeline/<name>.yaml          // 工作流定义 + dodRegistry
+runs/<runId>/                      // events.jsonl / run.json / <node>/工件 + meta.json
 ```

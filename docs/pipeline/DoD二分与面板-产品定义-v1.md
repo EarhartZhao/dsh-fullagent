@@ -146,3 +146,79 @@
 
 1. **G5 合并降级为可选**（默认关）——同意就按四个硬门禁写进 pipeline 定义。
 2. **`blockedReason` 由引擎重算**，Task Agent 不许自报状态——这条必须写进 #2 的修法里，否则面板永远不准。
+
+---
+
+# 补充 v1.1（回应 TECHNICAL-DESIGN 评审 #4 #7 与我自己的漏项）
+
+## 6. review 节点的有效性：清单闭合 + 证据必填 + 独立性
+
+只校验"评审意见文件存在"确实是形式主义——agent 写一行"看了，没问题"就过。有效的 review 必须满足三条机器校验，缺一条即节点失败：
+
+**① 清单闭合。** checklist 由 **pipeline 定义提供**，不由 agent 自己想（否则它只检查自己会的）。agent 必须逐项给结论，**少一项即失败**，不允许整体性结论。
+
+```yaml
+# reviews/S1-review-test.yaml
+reviewedNode: S1-product
+reviewer: 测试
+scope: [每条 acceptance 的可测性]
+checklist:                     # 来自定义，不是 agent 生成
+  - id: CHK-01
+    ask: 每条 acceptance 有 id 且唯一
+    status: pass               # pass | fail | na
+    evidence: "acceptance.yaml:1-42；check-ids.sh exit 0"
+  - id: CHK-02
+    ask: 每条有 给定/当/则 三段
+    status: fail
+    evidence: "ASC-007 缺「则」段，acceptance.yaml:88"
+```
+
+**② 证据必填。** `pass` 必须带可定位证据（`file:line` 或 `命令 + exit code`）；`fail` 必须指向具体条目 + 复现方式。`na` 必须写理由。**没有证据的 pass 一律判失败**——这是防"盖章"的唯一硬手段。
+
+**③ 独立性。** reviewer 的 agent id ≠ 被审节点 owner，自审直接拒收（同 §8.1 的评审者≠作者）。
+
+**结论不是 DoD。** review 节点 `passed` 只表示"已按清单完成评审"，结论可以是 fail。fail 的处置要写死，否则两个 agent 无限互踢：
+
+- 第 1 轮 fail → 被审节点回 `changes_requested`，自动返工，不打扰人
+- 连续 2 轮仍 fail → **升级成 `gate.ask`**，把"两个 agent 谈不拢"变成人的决策项（这正是 judgment 该出现的地方）
+- review 永远不能替代 gate，它只是 gate 的证据之一
+
+## 7. blockedReason 枚举（实现口径）
+
+```js
+blockedReason:
+  | 'human_gate'        // gate 已 open，等人签
+  | 'human_decision'    // attention：等决定/授权/资源
+  | 'upstream'          // 等上游节点，blockedBy 必填根因
+  | 'failed'            // 执行失败，已有 handler
+  | 'blocked_external'  // agent 已上报无法自救，等外部条件
+  | 'quota'             // 全局门/角色配额满，排队
+  | 'stalled'           // 无事件超过阈值
+  | 'running'           // 正常在跑（不阻塞）
+```
+
+`done` / `stale` 不进 `blockedReason`，只进计数。
+
+**面板分组映射（修正我 v1.0 的两个漏）：**
+
+| 面板顺序 | 分组名 | 收哪些枚举 |
+|---|---|---|
+| 1 | **等你处理** | `human_gate` + `human_decision`（v1.0 只写了"等你签"，漏了决定/授权也阻塞） |
+| 2 | **失败待处置** | `failed` + `blocked_external`（v1.0 漏了后者：动作不同但都归人/上级处置） |
+| 3 | 上游卡住（折叠） | `upstream`，只显示根因一行 |
+| 4 | 配额排队 | `quota` |
+| 5 | 超时无进展 | `stalled` |
+| — | 正常在跑 | `running`，只出数字 |
+
+排序仍按"等待时长 × 下游节点数"（仅作用于分组 1 和 3）。
+
+## 8. DoD 分流还漏了四项
+
+§7.3 的原则对，但落地缺四块，缺了就会被绕过：
+
+1. **`dod.machine` 条目必须有注册表。** 每条 = `{id, 命令, 期望退出码, 超时, 失败信息}`。只写名字（如 `asc-testable`）没有实现，属于**定义错误**，引擎报错退出，不许静默跳过——否则"验过"是假的。
+2. **缺负面清单 `dod.forbidden`。** 现在只有"必须通过"，没有"不许出现"：新增高危依赖、diff 里的密钥、改动 lockfile、写到允许目录外。这些无法用正向命令表达，必须有独立的禁止项。
+3. **缺工件闭合校验。** 节点 `outputs` 必须与 `meta.json.artifacts` 完全相等；多出未登记的工件即失败。否则 agent 可以产一个下游读的隐藏工件，绕过 DoD（这也是"子 agent 产物不入 meta 视为草稿"的落地）。
+4. **缺 DoD 版本化。** DoD 与阈值必须进 `policyVersion`，run 创建时固定快照；改 DoD **不追改在跑的 run**，只对新 run 生效，或用显式 `policy.update` 事件送达。否则改一条阈值能让所有在跑的 run 突然全红。
+
+前三条必须在 M0 一起做，第 4 条可以放 M1，但 `run.json` 现在就得留 `policyVersion` 字段，后面加会动所有事件 payload。
