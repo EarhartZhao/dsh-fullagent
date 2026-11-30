@@ -137,5 +137,54 @@ for (const [script, target, body, args] of MUTATIONS) {
   rmSync(root, { recursive: true, force: true })
 }
 
-console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条不符合预期`}：19 个脚本 × (1 合法 run + 10 坏数据)`)
+console.log('\n— 行内 brief 与节点相对绑定 —')
+const INLINE_OK = `目标：做一个多 agent 流水线\n成功指标：S0 到 S7 全流程跑通\n非目标：不做移动端\n`
+const BOUND_VIA_NODE = JSON.stringify({
+  runId: 'R1',
+  gates: [{ id: 'G1', bound: [{ path: 'prd.md', sha256: sha(FILES['run/S1-product/prd.md']) }] }],
+  artifacts: { 'prd.md': { nodeId: 'S1-product' } },
+}, null, 2)
+
+const EXTRAS = [
+  {
+    name: 'brief 行内写法（目标：… / 非目标：…）',
+    setup(r) { writeFileSync(join(r, 'run/S0-intake/brief.md'), INLINE_OK) },
+    script: 'check-brief.mjs', args: (r) => [R(r, 'S0-intake/brief.md')], expect: 0,
+  },
+  {
+    name: 'brief 行内写法漏了非目标',
+    setup(r) { writeFileSync(join(r, 'run/S0-intake/brief.md'), '目标：做一个多 agent 流水线\n成功指标：跑通\n') },
+    script: 'check-brief.mjs', args: (r) => [R(r, 'S0-intake/brief.md')], expect: 1,
+  },
+  {
+    name: 'brief 三个小节写在同一行',
+    setup(r) { writeFileSync(join(r, 'run/S0-intake/brief.md'), '目标：做流水线 成功指标：跑通 非目标：不做移动端\n') },
+    script: 'check-brief.mjs', args: (r) => [R(r, 'S0-intake/brief.md')], expect: 0,
+  },
+  {
+    name: 'bound 用 artifacts.nodeId 定位（run 根解析不到）',
+    setup(r) { writeFileSync(join(r, 'run/run.json'), BOUND_VIA_NODE) },
+    script: 'forbid-upstream.mjs', args: (r) => [R(r, 'S6-verify'), 'S1-product'], expect: 0,
+  },
+  {
+    name: 'bound 用 nodeId 定位且工件已被改',
+    setup(r) {
+      writeFileSync(join(r, 'run/run.json'), BOUND_VIA_NODE)
+      writeFileSync(join(r, 'run/S1-product/prd.md'), '# 被改了\n')
+    },
+    script: 'forbid-upstream.mjs', args: (r) => [R(r, 'S6-verify'), 'S1-product'], expect: 1,
+  },
+]
+
+for (const c of EXTRAS) {
+  root = build()
+  c.setup(root)
+  const r = exec(c.script, c.args(root))
+  const ok = r.code === c.expect && r.lines === 1
+  if (!ok) bad++
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${c.name.padEnd(44)} code=${r.code} expect=${c.expect}  ${r.out.slice(0, 56)}`)
+  rmSync(root, { recursive: true, force: true })
+}
+
+console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条不符合预期`}：19 个脚本 × (1 合法 run + 10 坏数据 + 5 边界用例)`)
 process.exitCode = bad === 0 ? 0 : 1

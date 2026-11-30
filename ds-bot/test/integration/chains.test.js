@@ -1,7 +1,11 @@
 // I1–I5 integration chains for M1: card → sign → hash invalidation → task event → restart.
 // Uses a fake host (no DSH, no real sessions). RED until engine-adapter.js lands.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { parse as parseYaml } from '../../../tools/lib/yaml.mjs'
 import { nodeStatus, world } from '../engine/harness.js'
 import { createEngineAdapter } from '../../src/host/engine-adapter.js'
 import { createFakeHost, gate, pipeline, sha256, work, writeNodeMeta } from './fake-host.js'
@@ -106,4 +110,46 @@ test('[I5] 重启恢复：dispose 后同一目录重建 adapter，状态与视�
   assert.deepEqual(again.view(), before, '重启再 pump 不得重复派单或改动状态')
   assert.equal(w.known().length, eventsBefore, '没有新事实就不该写新事件')
   again.dispose()
+})
+
+// The one integration case that must NOT use the fake runner: it proves the adapter's
+// DoD path still matches the real tools/*.mjs signature. Fixture copied from
+// tools/selftest.mjs so the two cannot drift apart silently.
+const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
+const GOOD_BRIEF = `# Brief\n\n## 目标\n让用户能查看订单。\n\n## 成功指标\n订单页可用率 99.9%。\n\n## 非目标\n不做订单导出。\n`
+
+test('[I4] 不注入 runCheck：真实 check-brief.mjs 判 S0，合规过、缺非目标不过', async (t) => {
+  const def = parseYaml(readFileSync(join(REPO_ROOT, '.dsh/pipeline/product-full.yaml'), 'utf8'))
+  const s0 = def.nodes.find(node => node.id === 'S0-intake')
+  assert.ok(s0.dod.machine.includes('check-brief'), 'product-full.yaml 的 S0 必须仍然挂真实 check-brief')
+
+  const runCase = async (content) => {
+    const w = await world(t, def)
+    w.start()
+    const host = createFakeHost({ dir: w.dir, runCheck: false })
+    const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, root: REPO_ROOT })
+    writeNodeMeta(w.dir, 'S0-intake', [{ path: 'brief.md', content, sha256: sha256(content) }])
+    await host.emitTask({
+      type: 'task.completed', botId: 'pm', sessionId: 's0', status: 'done',
+      taskId: w.snapshot().nodes['S0-intake'].taskId,
+    })
+    await adapter.pump()
+    return { w, host, adapter }
+  }
+
+  const good = await runCase(GOOD_BRIEF)
+  assert.equal(nodeStatus(good.w.snapshot(), 'S0-intake'), 'passed', '合规 brief 必须由真实脚本判过')
+  good.adapter.dispose()
+
+  // 行内写法是 agent 最可能用的格式，S0 第一天就会被它误拒，必须一起守住。
+  const inline = await runCase('目标：让用户能查看订单。\n成功指标：订单页可用率 99.9%。\n非目标：不做订单导出。\n')
+  assert.equal(nodeStatus(inline.w.snapshot(), 'S0-intake'), 'passed', '行内 brief 也必须能过')
+  inline.adapter.dispose()
+
+  const bad = await runCase(GOOD_BRIEF.replace('\n## 非目标\n不做订单导出。\n', '\n'))
+  assert.notEqual(nodeStatus(bad.w.snapshot(), 'S0-intake'), 'passed', '缺非目标的 brief 必须不过')
+  assert.equal(nodeStatus(bad.w.snapshot(), 'S0-intake'), 'blocked', '失败要停在 blocked，不能假装完成')
+  assert.ok(bad.w.known().some(entry => entry.kind === 'task.reported' && entry.reportKind === 'failed'), '失败必须留痕')
+  assert.match(JSON.stringify(bad.host.notifications), /S0-intake|DoDNotMet|brief/, '人要看到为什么没过')
+  bad.adapter.dispose()
 })

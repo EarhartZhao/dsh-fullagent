@@ -11,6 +11,31 @@ function collectBound(node, out) {
   for (const v of Object.values(node)) collectBound(v, out)
 }
 
+// bound 里的路径是节点相对路径；run.json 的 artifacts 带 nodeId。
+// 两种定位都试，先原路径（兼容早期 fixture），再 A/<nodeId>/<path>。
+function locate(runDir, doc, p) {
+  const direct = resolve(runDir, p)
+  if (isFile(direct)) return direct
+  const meta = findArtifactMeta(doc, p)
+  if (meta && meta.nodeId) {
+    const alt = join(runDir, meta.nodeId, p)
+    if (isFile(alt)) return alt
+  }
+  return null
+}
+
+function findArtifactMeta(node, p) {
+  if (!node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const x of node) { const r = findArtifactMeta(x, p); if (r) return r }
+    return null
+  }
+  const a = node.artifacts
+  if (a && typeof a === 'object' && !Array.isArray(a) && a[p] && typeof a[p] === 'object') return a[p]
+  for (const v of Object.values(node)) { const r = findArtifactMeta(v, p); if (r) return r }
+  return null
+}
+
 run((argv) => {
   const dir = arg(argv, 0, '{dir}')
   if (!isDir(dir)) return fail(`目录不存在: ${dir}`)
@@ -27,8 +52,8 @@ run((argv) => {
 
   const drift = []
   for (const b of bound) {
-    const abs = resolve(runDir, b.path)
-    if (!isFile(abs)) { drift.push(`${b.path} 已不存在`); continue }
+    const abs = locate(runDir, doc, b.path)
+    if (!abs) { drift.push(`${b.path} 已不存在`); continue }
     if (sha256(abs) !== b.sha256) drift.push(b.path)
   }
   if (drift.length) return fail(`${drift.length} 个已签字工件被改动: ${drift.slice(0, 3).join('、')}${needs.length ? `（本节点上游: ${needs.join(',')}）` : ''}`)

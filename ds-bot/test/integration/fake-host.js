@@ -27,7 +27,7 @@ export const gate = (id, needs, extra = {}) => ({
   ...extra,
 })
 
-export function createFakeHost({ dir }) {
+export function createFakeHost({ dir, runCheck = true }) {
   const room = { id: 'room-1', name: 'SDLC', workDir: dir }
   const tasks = []
   const notifications = []
@@ -46,8 +46,9 @@ export function createFakeHost({ dir }) {
       return task
     },
     onTaskEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
-    // Production runs the real tools/*.mjs; the fake host answers deterministically.
-    runCheck: () => ({ exitCode: 0, output: 'fake' }),
+    // Production runs the real tools/*.mjs; the fake host answers deterministically
+    // unless a test asks for the real scripts (`runCheck: false`).
+    ...(runCheck ? { runCheck: () => ({ exitCode: 0, output: 'fake' }) } : {}),
     notifyUser(text, meta = {}) { notifications.push({ text, ...meta }) },
     logRoom(_room, line) { logs.push(line) },
     save: async () => {},
@@ -57,7 +58,7 @@ export function createFakeHost({ dir }) {
   }
   return {
     rt, room, tasks, notifications, logs,
-    emitTask: event => { for (const listener of listeners) listener({ roomId: room.id, ...event }) },
+    emitTask: event => Promise.all([...listeners].map(listener => listener({ roomId: room.id, ...event }))),
   }
 }
 

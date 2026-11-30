@@ -1,0 +1,26 @@
+name: test
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+jobs:
+  suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The engine core imports no DSH package, so these suites need no install.
+      - name: engine contract (28)
+        run: npm run test:engine
+        working-directory: ds-bot
+      - name: integration chains (6)
+        run: npm run test:integration
+        working-directory: ds-bot
+      - name: DoD scripts selftest
+        run: node tools/selftest.mjs
+      - name: replay the full pipeline
+        run: node tools/smoke-pipeline.mjs
