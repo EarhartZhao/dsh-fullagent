@@ -130,12 +130,21 @@ function fillCommand(cmd, { artifact, dir, needs = [] }) {
 }
 
 function renderBrief({ pipeline, state, node, workDir, artifacts }) {
+  const manager = node.mode === 'manager'
   const lines = [
     `Engine run "${state.runId}" of pipeline "${pipeline?.pipeline ?? ''}", node "${node.id}" (${node.kind}).`,
     `You are the ${node.owner} agent responsible for this node. Work inside ${workDir}.`,
     node.kind === 'review'
       ? `Review the upstream work of "${node.reviewOf}". Write reviews/${node.id}.yaml with checklist: ${node.checklist.join(', ')}. Every item needs status pass|fail and evidence (path:line or command + exit code).`
-      : `Write exactly these outputs, no more and no less: ${node.outputs.join(', ')}.`,
+      : manager
+        ? [
+            'You are the manager of this node: do not do the detailed work yourself.',
+            'Split it with worker_spawn({ title, brief }). Each call starts one worker; worker_list() shows the remaining slots and every worker\'s status.',
+            'Each worker runs in its own folder; when it finishes, its result arrives in this conversation as a message.',
+            `When every worker has reported, aggregate their output into exactly these files yourself: ${node.outputs.join(', ')}.`,
+            'If worker_spawn is refused with { ok: false, code: "WorkerLimitExceeded" }, do not retry the same split; wait for a running worker to report first.',
+          ].join('\n')
+        : `Write exactly these outputs, no more and no less: ${node.outputs.join(', ')}.`,
     node.needs.length > 0 ? `This node needs: ${node.needs.join(', ')}. Read their outputs before you start.` : 'This is a root node; no upstream work.',
   ]
   if (artifacts.length > 0) {
@@ -523,12 +532,14 @@ export function createEngineAdapter({
       at: now(),
     })
     saveMap()
-    // Every engine task session gets the worker tools; the tool itself refuses when
-    // the task is not a manager. Bot sessions never get them.
-    try {
-      await rt?.attachWorkerTools?.(started?.sessionId ?? sessionId)
-    } catch (error) {
-      log(`worker tools for ${effect.taskId} not attached: ${error?.message ?? error}`)
+    // Only a manager can spawn workers, so only a manager session gets the tools: a
+    // worker seeing worker_spawn would be an invitation the core would refuse anyway.
+    if ((effect.mode ?? node.mode) === 'manager') {
+      try {
+        await rt?.attachWorkerTools?.(started?.sessionId ?? sessionId)
+      } catch (error) {
+        log(`worker tools for ${effect.taskId} not attached: ${error?.message ?? error}`)
+      }
     }
     return rtTaskId
   }
