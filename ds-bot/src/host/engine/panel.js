@@ -38,8 +38,9 @@ function reasonOf(state, node) {
   return reason
 }
 
-// When the wait started. Older snapshots may carry only a rejection or the gate's
-// openedAt; the panel must still order them deterministically instead of guessing now.
+// When the wait started, from that node's own record. A snapshot that carries no moment
+// for the node returns null: the panel says "unknown", it never borrows the run's
+// updatedAt or the current time, because a made-up wait would reorder the screen.
 function blockedAtOf(state, node) {
   const gate = node.kind === 'gate' ? state.gates?.[node.id] : undefined
   return node.blockedAt
@@ -47,9 +48,11 @@ function blockedAtOf(state, node) {
     ?? node.lastRejected?.at
     ?? node.activatedAt
     ?? state.startedAt
-    ?? state.updatedAt
-    ?? 0
+    ?? null
 }
+
+// A waiting node with no known start sorts after every node with a known one.
+const weightOf = item => (item.waitingMs === null ? -1 : item.waitingMs * (1 + item.downstream))
 
 // Ratio in [0, 1] or null. A number outside [0, 1] is an absolute count, not a ratio,
 // and is refused rather than guessed at same as a missing budget.
@@ -69,7 +72,7 @@ export function budgetRatioOf(state) {
 }
 
 function compareItems(a, b) {
-  const weight = b.waitingMs * (1 + b.downstream) - a.waitingMs * (1 + a.downstream)
+  const weight = weightOf(b) - weightOf(a)
   if (weight !== 0) return weight
   return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0
 }
@@ -118,7 +121,7 @@ export function panel(state = {}, { now } = {}) {
       nodeId: node.id,
       reason,
       group,
-      waitingMs: Math.max(0, clock - at),
+      waitingMs: at === null ? null : Math.max(0, clock - at),
       downstream: downstreamCount(node.id),
       at,
     })

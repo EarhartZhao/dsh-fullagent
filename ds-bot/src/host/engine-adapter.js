@@ -325,7 +325,6 @@ export function createEngineAdapter({
         ifRejected: gate.ask.map(item => item.ifRejected),
         hashPreview: bound.map(item => shortHash(item.sha256)).join(' · '),
         changed: changedPaths.size > 0,
-        changedBinds: [...changedPaths],
         decision: gate.decision === null ? null : { by: gate.decision.by, note: gate.decision.note ?? null },
       }
     })
