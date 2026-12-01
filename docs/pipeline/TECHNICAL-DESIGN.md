@@ -406,6 +406,7 @@ Task Agent 从中选一个并给理由，引擎校验后落盘。跳步、越级
 2. Gate Service 对 `binds` 每个文件算 sha256
 3. 人签：`{by, at, note, bound:[{path, sha256}]}`
 4. 之后再进此 gate 或过门时重算；**hash 不一致 → gate 回 open，下游 stale**
+5. **被 stale 波及的下游 gate 不算「待签」。** 只有**签名失效**（hash 变）或**被撤销**（§8.7）的门禁自己回 `open`、可重签；作为下游被波及的 gate 一律回 `closed` 并清 `openedAt`——它等的是上游，不是人。否则撤销 G1 之后 G2 也会被算成"等你签"，面板显示「等你处理 2」（M2 真机抓到）。
 
 core 只比对，不计算。
 
@@ -415,6 +416,7 @@ core 只比对，不计算。
 - 目标及传递后代 → stale，清 decision
 - **必须带 `reason.code` + 指向具体条目**（v1.1 新增，见 §8.5）
 - "再改改"等于没驳回，拒收
+- 驳回造成的 stale 同样适用 §8.1 第 5 条：被波及的下游 gate 回 `closed`，要等上游重跑并再次激活才会重新 `open`
 
 ### 8.3 gate 拒绝机器上报
 
@@ -471,6 +473,7 @@ core 只比对，不计算。
 - `gateTimeoutMs` 默认 **6h**，设 `0` 关闭。
 - `gate.opened` 到点提醒**一次**：含 gateId、已等多久、`ask` 条数、**被它挡住的节点数**。
 - 只提醒一次，不翻倍轰炸；签 / 驳 / 撤后清除该 gate 的提醒状态。
+- gate 一旦被 stale / `closed`，超时提醒**随之作废**——不给一个签不了的 gate 排提醒。
 - 到期处理进 pump 的 `timer` 分支——M1 里 gate 到点没有分支，等于静默丢弃。
 
 ---
@@ -600,7 +603,7 @@ panel(state, { now }) -> {
 | 排序 | 组内按 `waitingMs × (1 + downstream)` 降序，同分按 `nodeId` 字典序，保证可复现 |
 | 折叠 | `upstream` 同一根因只留一行，写"挡了 N 个"；`folds[].blockedCount` 是它挡住的节点数 |
 | tone | 含 `human_gate\|human_decision\|failed` → `red`；只有 `blocked_external\|quota\|stalled` → `yellow`；仅 `running` → `gray` |
-| 等待时长 | `apply()` 在节点状态每次变化时记 `node.since = entry.at`；`waitingMs = now - node.since`。事件不带 `at` 时 `since` 缺失，`waitingMs` 为 `null` 并排在组尾——**不许拿 `state.updatedAt` 或当前时间兜底**，那等于编造 |
+| 等待时长 | `apply()` 在节点**每次状态变化**时写 `node.blockedAt = entry.at`（journal 给每条事件补 `at`，真机一定有）；`waitingMs = now - node.blockedAt`。节点**没有任何自己的时间戳**时 `blockedAt` 缺失，`waitingMs` 出 `null` 并排在组尾——**不许拿 `state.updatedAt` 或当前时间兜底**，那等于编造（真机已确认） |
 
 **验收**：20-Task fixture 断言 `line`、折叠数、排序、`tone`；闭眼测试 5 秒内说出"只有 G3 卡着，签了它 4 个节点会起来"。
 
