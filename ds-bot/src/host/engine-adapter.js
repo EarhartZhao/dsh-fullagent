@@ -232,6 +232,9 @@ export function createEngineAdapter({
   // must never be mapped to the new seat: in a real host every event carries its
   // title, so the title alone would match the new round (same task id).
   const retired = new Set()
+  // Engine task ids whose host task is being created. The host emits task events
+  // while startTask runs, before the mapping exists; those are expected, not noise.
+  const dispatching = new Set()
   const gateReminders = new Set()
   // Gate id -> the deadline armed when it opened. The adapter clock and the journal
   // clock are the same in production; keeping the moment here also makes the delay
@@ -536,7 +539,14 @@ export function createEngineAdapter({
       ? brief
       : `${brief}\n\nYour earlier turn in this manager task ended while its workers were still running. Their results are now in:\n${continuation.map((text, index) => `${index + 1}. ${text}`).join('\n')}\nNow aggregate them into exactly these files yourself: ${node.outputs.join(', ')} and end your turn. If a worker failed, decide whether to spawn a replacement or report the failure upstream.`
     const title = worker ? `[${effect.taskId}] worker of ${effect.parentTaskId}` : `[${effect.taskId}] ${node.id}`
-    const started = await dispatcher(sessionId, { title, brief: finalBrief, workdir })
+    dispatching.add(effect.taskId)
+    let started
+    try {
+      started = await dispatcher(sessionId, { title, brief: finalBrief, workdir })
+    } catch (error) {
+      dispatching.delete(effect.taskId)
+      throw error
+    }
     const rtTaskId = started?.task?.id ?? started?.id ?? started
     const nextSessionId = started?.sessionId ?? sessionId
     // A continuation or a rebuild replaces the seat for the same engine task. The
@@ -558,6 +568,7 @@ export function createEngineAdapter({
       mode: effect.mode ?? 'worker',
       at: now(),
     })
+    dispatching.delete(effect.taskId)
     saveMap()
     // Only a manager can spawn workers, so only a manager session gets the tools: a
     // worker seeing worker_spawn would be an invitation the core would refuse anyway.
@@ -1004,8 +1015,9 @@ export function createEngineAdapter({
       log(`ignoring event for a retired seat ${event.taskId ?? event.sessionId}`)
       return undefined
     }
-    // A task event may already carry the engine task id (tests and the dispatch
-    // title do); in DSH it carries the host task id, which the map knows.
+    // Tests and direct callers pass the engine task id itself. A real host event
+    // always carries its own k_… host task id, which is matched through `dispatched`
+    // below, so this level is not a production path.
     const direct = state.tasks?.[event.taskId]
     if (direct !== undefined) {
       return { taskId: direct.id, nodeId: direct.nodeId, rtTaskId: event.taskId, sessionId: event.sessionId, workDir: nodeDirOf(direct.nodeId) }
@@ -1025,7 +1037,7 @@ export function createEngineAdapter({
       // Only the suspicious case is logged (the title names an engine task): every
       // ordinary background task also passes through here, and logging all of them
       // would flood the host log.
-      if (found !== null && dispatched.has(found[1])) {
+      if (found !== null && dispatched.has(found[1]) && !dispatching.has(found[1])) {
         log(`ignoring event for unknown host task ${event.taskId}; its title names ${found[1]} but it is not the current seat`)
       }
       return undefined
