@@ -77,6 +77,7 @@ panel(state, { now }) -> {
 4. `upstream` 组折叠：同一根因只留一行，写"挡了 N 个"；`folds[].blockedCount` 是它挡住的节点数。
 5. `tone`：有 `human_gate|human_decision|failed` → `red`；只有 `blocked_external|quota|stalled` → `yellow`；仅 `running` → `gray`。
 6. 面板由引擎从事件重算，agent 不得自报（沿用 §11.3）。
+7. **等待时长的来源**：`apply()` 在节点状态每次变化时记 `node.since = entry.at`（journal 给每条事件补 `at`，所以真机一定有）；`panel` 用 `now - node.since` 算 `waitingMs`。纯函数测试里事件可以不带 `at`，此时 `since` 缺失，`waitingMs` 出 `null` 并排在组尾——**不许拿 `state.updatedAt` 或当前时间兜底**，那等于编造。
 
 **20-Task 闭眼测试**：fixture 造 20 个 task 的 state，断言 `line` 文案、`folds` 折叠数量、`groups` 排序，以及"只有 G3 卡着，签了 4 个节点会起来"这条结论能从模型里读出来。
 
@@ -84,6 +85,7 @@ panel(state, { now }) -> {
 
 | 谁 | 文件 | 内容 |
 |---|---|---|
+| 开发 | `ds-bot/src/host/engine/core.js` | `apply()` 记 `node.since`（节点状态变更时刻，取自 `entry.at`） |
 | 开发 | `ds-bot/src/host/engine/gates.js` | `revoke` 分支：条件、note 校验、`gate.reopened{reason:'revoked'}`、`staleDownstream` |
 | 开发 | `ds-bot/src/host/engine/panel.js` | 新文件，纯函数，无 IO / 无 fs / 无时钟 |
 | 开发 | `ds-bot/src/host/engine-adapter.js` | `onGoalControl` 增 revoke；gate 超时到期分支；§4 变更标记与合批；`view().panel` |
