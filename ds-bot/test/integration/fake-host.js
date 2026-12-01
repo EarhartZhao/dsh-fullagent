@@ -45,8 +45,10 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
   const tasks = []
   const delivered = []
   const attached = []
+  const presets = []
   const notifications = []
   const logs = []
+  const warnings = []
   const listeners = new Set()
   let count = 0
   const rt = {
@@ -71,6 +73,11 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     taskById: id => tasks.find(task => task.id === id),
     // The engine attaches worker_spawn/worker_list to the sessions that may spawn.
     async attachWorkerTools(sessionId) { attached.push(sessionId) },
+    // M3b: an engine task session is pinned to a preset. The host channel is the
+    // implementation's choice; the integration only needs to see the request.
+    async setTaskPreset(sessionId, preset, extra = {}) { presets.push({ sessionId, preset, ...extra }) },
+    async setSessionPreset(sessionId, preset, extra = {}) { presets.push({ sessionId, preset, ...extra }) },
+    permissionPresets: { set: (session, preset) => presets.push({ sessionId: session?.id ?? session, preset }) },
     logRoom(_room, line) { logs.push(line) },
     save: async () => {},
     roomOf: id => (id === room.id ? room : undefined),
@@ -95,10 +102,10 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
       target.sessions[member.id] = id
       return { id, brief: `brief of ${member.name}` }
     },
-    warn() {},
+    warn(...args) { warnings.push(args.map(String).join(' ')) },
   }
   return {
-    rt, room, tasks, attached, delivered, notifications, logs,
+    rt, room, tasks, attached, presets, delivered, notifications, logs, warnings,
     emitTask: event => Promise.all([...listeners].map(listener => listener({ roomId: room.id, ...event }))),
   }
 }
