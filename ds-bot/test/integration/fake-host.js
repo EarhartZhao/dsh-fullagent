@@ -43,6 +43,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
   // members. That is the shape the first real dispatch died on.
   const room = { id: 'room-1', name: 'SDLC', workDir: dir, members: team.map(bot => bot.id) }
   const tasks = []
+  const delivered = []
   const notifications = []
   const logs = []
   const listeners = new Set()
@@ -63,6 +64,10 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     // unless a test asks for the real scripts (`runCheck: false`).
     ...(runCheck ? { runCheck: () => ({ exitCode: 0, output: 'fake' }) } : {}),
     notifyUser(text, meta = {}) { notifications.push({ text, ...meta }) },
+    // Engine -> a task Session. The engine relays a worker's result to its manager here.
+    async deliver(payload) { delivered.push(payload) },
+    // What recover() asks when a restart decides whether a dispatch is still alive.
+    taskById: id => tasks.find(task => task.id === id),
     logRoom(_room, line) { logs.push(line) },
     save: async () => {},
     roomOf: id => (id === room.id ? room : undefined),
@@ -90,7 +95,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     warn() {},
   }
   return {
-    rt, room, tasks, notifications, logs,
+    rt, room, tasks, delivered, notifications, logs,
     emitTask: event => Promise.all([...listeners].map(listener => listener({ roomId: room.id, ...event }))),
   }
 }
