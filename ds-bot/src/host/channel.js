@@ -1,6 +1,7 @@
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { validateEngineStart } from './engine-host.js'
 import { PUBLISH_ISSUE } from './issue-report.js'
 import { install as installBtw } from './btw.js'
 import { install as installSide } from './side.js'
@@ -28,6 +29,8 @@ const LANGUAGES = {
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
 // The goal panel's buttons that the engine answers when a room is engine-driven.
 const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'pause', 'resume', 'stop'])
+// The run-directory and definition checks live on the engine host, so every caller
+// of openEngine gets them, not only this HTTP route.
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 // Programming and file system errors are DS Bot's own faults, logged with their stack;
@@ -569,6 +572,8 @@ export function install(rt) {
         case 'engine-start': {
           await rt.load()
           const roomId = String(body.roomId ?? '')
+          const refusal = validateEngineStart(rt.roomOf?.(roomId), body)
+          if (refusal !== undefined) return fail(refusal, 'bot/refused')
           try {
             const engine = rt.openEngine?.(roomId, {
               ...(body.dir === undefined ? {} : { dir: String(body.dir) }),

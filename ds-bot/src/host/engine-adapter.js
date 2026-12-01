@@ -22,6 +22,31 @@ const ACTIVE_TASK = new Set(['queued', 'working', 'blocked'])
 const DONE_TASK = new Set(['reported', 'failed', 'handback', 'lost'])
 const REPORTABLE_TASK = new Set(['queued', 'working', 'blocked'])
 const MAX_ACTIVATE_PER_STEP = 1000
+// §10.2: the same dispatch is tried three more times before the node is blocked.
+const DISPATCH_BACKOFF_MS = Object.freeze([30_000, 120_000, 600_000])
+// A DoD command may only run a repository script with the three documented
+// placeholders. The registry itself comes from the caller, so anything that could
+// reach a shell (`;`, `$()`, backticks) is refused here, not at spawn time.
+const SAFE_DOD_CMD = /^node tools\/[A-Za-z0-9._-]+\.(?:mjs|cjs|js)(?: \{(?:artifact|dir|needs)\})*$/
+
+// Returns a human-readable problem, or undefined when the definition is safe to run.
+export function validatePipelineDefinition(def, { maxNodes = 200 } = {}) {
+  if (def === null || typeof def !== 'object' || Array.isArray(def)) return 'pipeline must be an object'
+  if (!Array.isArray(def.nodes) || def.nodes.length === 0) return 'pipeline needs nodes'
+  if (def.nodes.length > maxNodes) return `pipeline has ${def.nodes.length} nodes; the limit is ${maxNodes}`
+  for (const field of ['dodRegistry', 'forbiddenRegistry']) {
+    const registry = def[field]
+    if (registry === undefined) continue
+    if (registry === null || typeof registry !== 'object' || Array.isArray(registry)) return `${field} must be an object`
+    for (const [id, entry] of Object.entries(registry)) {
+      const cmd = String(entry?.cmd ?? '').trim()
+      if (!SAFE_DOD_CMD.test(cmd)) {
+        return `${field}.${id} must run a script under tools/ with only {artifact}, {dir} or {needs} placeholders`
+      }
+    }
+  }
+  return undefined
+}
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 const shellQuote = value => `"${String(value).replace(/(["\\$`])/g, '\\$1')}"`
@@ -172,6 +197,17 @@ export function createEngineAdapter({
   } catch {
     // no map yet, or a torn file: dispatch writes the file again on the next task
   }
+  // Engine task id -> a dispatch that failed and waits for its backoff slot.
+  const retryFile = join(runDir, 'retries.json')
+  const retries = new Map()
+  try {
+    const saved = JSON.parse(readFileSync(retryFile, 'utf8'))
+    for (const [key, value] of Object.entries(saved)) {
+      if (Number.isFinite(value?.nextAt) && value.effect !== undefined) retries.set(key, value)
+    }
+  } catch {
+    // no failed dispatch yet
+  }
   const gateReminders = new Set()
   // A node works in its own directory under the run directory: the DoD scripts find
   // run.json by walking up from there, and `<runDir>/<nodeId>/meta.json` is where the
@@ -189,6 +225,13 @@ export function createEngineAdapter({
     const temp = `${taskFile}.${process.pid}.tmp`
     writeFileSync(temp, JSON.stringify(plain, null, 2))
     renameSync(temp, taskFile)
+  }
+
+  function saveRetries() {
+    mkdirSync(runDir, { recursive: true })
+    const temp = `${retryFile}.${process.pid}.tmp`
+    writeFileSync(temp, JSON.stringify(Object.fromEntries(retries), null, 2))
+    renameSync(temp, retryFile)
   }
 
   function nodeOf(nodeId) {
@@ -398,6 +441,61 @@ export function createEngineAdapter({
     }
   }
 
+  // §10.2: a failed dispatch waits 30s / 2min / 10min and is tried again; only after
+  // all three waits fail does the node block. A permanent configuration error (unknown
+  // agent, no Session) would never succeed, so it fails at once instead of wasting
+  // twelve minutes.
+  function permanentDispatchError(error) {
+    return /unknown agent|no Session|not a member|Unknown group chat|no task dispatcher/i.test(String(error?.message ?? error))
+  }
+
+  async function scheduleRetry(effect, error) {
+    const count = (retries.get(effect.taskId)?.count ?? 0) + 1
+    if (permanentDispatchError(error) || count > DISPATCH_BACKOFF_MS.length) {
+      retries.delete(effect.taskId)
+      saveRetries()
+      await failNode(effect.node, effect.taskId, error?.message ?? error)
+      return
+    }
+    const delay = DISPATCH_BACKOFF_MS[count - 1]
+    retries.set(effect.taskId, {
+      effect,
+      count,
+      nextAt: now() + delay,
+      lastError: String(error?.message ?? error).slice(0, 300),
+    })
+    saveRetries()
+    pump.arm(now() + delay)
+    log(`dispatch of ${effect.taskId} failed (attempt ${count}/${DISPATCH_BACKOFF_MS.length}); retry in ${Math.round(delay / 1000)}s: ${error?.message ?? error}`)
+  }
+
+  async function retryDue() {
+    if (retries.size === 0) return false
+    let progressed = false
+    for (const [taskId, entry] of retries) {
+      if (entry.nextAt > now()) {
+        pump.arm(entry.nextAt)
+        continue
+      }
+      const node = nodeOf(entry.effect.node)
+      const task = journal.state().tasks[taskId]
+      if (node === undefined || task === undefined || !ACTIVE_TASK.has(task.status)) {
+        retries.delete(taskId)
+        saveRetries()
+        continue
+      }
+      try {
+        await dispatchTask(entry.effect)
+        retries.delete(taskId)
+        saveRetries()
+        progressed = true
+      } catch (error) {
+        await scheduleRetry(entry.effect, error)
+      }
+    }
+    return progressed
+  }
+
   async function runEffects(events) {
     const fx = core.effects(events)
     for (const effect of fx.dispatch) {
@@ -405,7 +503,7 @@ export function createEngineAdapter({
         await dispatchTask(effect)
       } catch (error) {
         log(`dispatch of ${effect.taskId} failed: ${error?.message ?? error}`)
-        await failNode(effect.node, effect.taskId, error?.message ?? error)
+        await scheduleRetry(effect, error)
       }
     }
     for (const effect of fx.openGate) await openGate(effect)
@@ -429,6 +527,7 @@ export function createEngineAdapter({
     let progress = false
     const state = journal.state()
     if (state.status !== 'running') return false
+    if (await retryDue()) return true
     const reopened = core.verifyBindings(state)
     if (reopened.length > 0) {
       commit(() => reopened)
@@ -641,6 +740,8 @@ export function createEngineAdapter({
   async function start(def = pipeline) {
     const state = journal.state()
     if (state.status === 'running' || state.status === 'paused') return { runId: state.runId, started: false, view: sync() }
+    const problem = validatePipelineDefinition(def)
+    if (problem !== undefined) throw Object.assign(new Error(problem), { code: 'bot/invalid' })
     const produced = commit(() => core.start(def, { now, id: runId, policyVersion: def?.policyVersion }))
     await pump.pump()
     return { runId: journal.state().runId, started: true, events: produced, view: sync() }

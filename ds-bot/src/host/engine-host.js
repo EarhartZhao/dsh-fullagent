@@ -1,10 +1,42 @@
 // Engine lifetime on the host: one adapter per room, rebuilt from disk after a
 // restart, disposed when the room goes away. The adapter owns the Run; this module
 // only keeps the registry and the default run directory.
-import { join } from 'node:path'
-import { createEngineAdapter } from './engine-adapter.js'
+import { join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createEngineAdapter, validatePipelineDefinition } from './engine-adapter.js'
 
 const safe = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_')
+
+// The checkout this plugin lives in. A DoD command runs from here, so a run
+// definition coming from outside may only point inside it.
+const PLUGIN_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
+
+const inside = (parent, child) => {
+  const base = resolve(parent)
+  const target = resolve(child)
+  return target === base || target.startsWith(`${base}${sep}`)
+}
+
+// Where a run may live and which code it may execute. `openEngine` is not the only
+// entry (a caller can start a run from its own code), so the check belongs here and
+// every path creates an adapter through it.
+export function validateEnginePaths(room, options = {}) {
+  if (room === undefined) return 'Unknown group chat'
+  if (options.dir !== undefined) {
+    if (room.workDir === undefined) return 'This group has no folder, so a custom run directory is not allowed.'
+    if (!inside(room.workDir, String(options.dir))) return 'The run directory must stay inside the group folder.'
+  }
+  if (options.root !== undefined && !inside(PLUGIN_ROOT, String(options.root))) return 'root must stay inside the DS Bot checkout.'
+  if (options.toolsDir !== undefined && !inside(PLUGIN_ROOT, String(options.toolsDir))) return 'toolsDir must stay inside the DS Bot checkout.'
+  return undefined
+}
+
+// The HTTP entry also carries the definition, so it gets the graph check as well.
+export function validateEngineStart(room, body = {}) {
+  const paths = validateEnginePaths(room, body)
+  if (paths !== undefined) return paths
+  return validatePipelineDefinition(body.pipeline)
+}
 
 export function install(rt) {
   rt.engines = new Map()
@@ -21,6 +53,8 @@ export function install(rt) {
   function openEngine(roomId, options = {}) {
     const room = rt.roomOf?.(roomId)
     if (room === undefined) throw Object.assign(new Error('Unknown group chat'), { code: 'bot/not-found' })
+    const refusal = validateEnginePaths(room, options)
+    if (refusal !== undefined) throw Object.assign(new Error(refusal), { code: 'bot/refused' })
     const known = rt.engines.get(roomId)
     if (known !== undefined) return known
     return createEngineAdapter({
