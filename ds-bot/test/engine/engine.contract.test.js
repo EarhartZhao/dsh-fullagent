@@ -359,6 +359,31 @@ test('[⑯] 签字后工件被改：gate 回 open、下游 stale、不静默沿�
   assert.equal(oldHash?.code, 'StaleArtifact', '旧 hash 的签字必须被拒')
 })
 
+// M2 真机抓到的：被撤销/被篡改波及的下游 gate 不能回 open——它等的是上游，不是人。
+// 只给签名失效的那个 gate 自己回 open，下游一律 closed 并清掉 openedAt（否则重启后
+// 旧的 deadline 还在，超时提醒要么立刻炸要么永远不响）。
+test('M2：只有签名失效的 gate 自己回 open，下游 gate 回 closed', async (t) => {
+  const w = await started(t, [work('A', 'frontend'), gate('G1', ['A']), gate('G2', ['G1']), work('B', 'backend', ['G2'])])
+  prepare(w, 'A')
+  activate(w, 'G1')
+  assert.equal(gateState(w.snapshot(), 'G1'), 'open')
+  w.journal.commit(() => w.core.sign(w.snapshot(), {
+    gateId: 'G1', decision: 'approve', note: 'ok', bound: [{ path: 'A.md', sha256: sha('A.md') }],
+  }))
+  activate(w, 'G2')
+  assert.equal(gateState(w.snapshot(), 'G2'), 'open', '签完 G1，G2 打开等签')
+  assert.ok(Number.isFinite(w.snapshot().gates.G2.openedAt), 'open 的 gate 有等待起点')
+
+  w.journal.commit(() => w.core.changeArtifact(w.snapshot(), { nodeId: 'A', path: 'A.md', sha256: sha('A-v2') }))
+  const state = w.snapshot()
+  assert.equal(gateState(state, 'G1'), 'open', '签名失效的 gate 自己回 open，可重签')
+  assert.equal(gateState(state, 'G2'), 'closed', '被波及的下游 gate 回 closed，不许装成待签')
+  assert.equal(state.gates.G2.openedAt, null, 'closed 的 gate 不留旧 deadline')
+  assert.equal(nodeStatus(state, 'G2'), 'stale', '下游 gate 节点必须 stale')
+  assert.equal(nodeStatus(state, 'B'), 'stale')
+  assertReplay(w, assert)
+})
+
 test('[⑰] 工件闭合：outputs 与申报 artifacts 不一致必须拒绝', async (t) => {
   const w = await started(t, [work('A', 'frontend')])
   const { error } = ready(w, 'A', {

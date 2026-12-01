@@ -12,6 +12,7 @@ import { test } from 'node:test'
 import { nodeStatus, world } from '../engine/harness.js'
 import { createEngineAdapter } from '../../src/host/engine-adapter.js'
 import { install as installEngineHost } from '../../src/host/engine-host.js'
+import { createJournal } from '../../src/host/engine/journal.js'
 import { createFakeHost, gate, pipeline, sha256, work, writeNodeMeta } from './fake-host.js'
 
 const HOUR = 3_600_000
@@ -320,4 +321,50 @@ test('[R10] engineOf 命名冲突：pipelineEngineOf 才是 adapter，engineOf �
   assert.equal(typeof rt.pipelineEngineOf('room-1')?.onGoalControl, 'function', '不能是字符串')
   assert.equal(typeof rt.engineOf('room-1'), 'string', '模型引擎的语义没被顶掉')
   engine.dispose()
+})
+
+// R11：引擎在真 host 里由 openEngine 建出来，不传 gateTimeoutMs 时必须用 adapter 的
+// 6h 默认。真机上这里曾传 `?? 0`，超时提醒从来没响过，而测试都直接构造 adapter 所以全绿。
+test('[R11] 走 openEngine 的默认超时真的是 6h（真机曾被 ?? 0 关死）', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'm2-default-timeout-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const def = DEF()
+  const host = createFakeHost({ dir })
+  installEngineHost(host.rt)
+  const runDir = join(dir, '.dsh', 'engine', 'run-1')
+
+  // 先跑起来把 G1 打开（走 openEngine，不传 gateTimeoutMs，默认值必须生效）。
+  const first = host.rt.openEngine('room-1', { dir: runDir, pipeline: def })
+  await first.start(def)
+  const s0 = first.view().nodes.find(node => node.id === 'S0')
+  writeNodeMeta(runDir, 'S0', [{ path: 'S0.md', content: 'v1', sha256: sha256('v1') }])
+  await host.emitTask({ type: 'task.completed', botId: 'bot-pm', sessionId: 'session-room-1-bot-pm', status: 'done', taskId: s0.taskId })
+  await first.pump()
+  assert.equal(first.view().gates.find(card => card.gateId === 'G1').state, 'open', 'S0 过闸后 G1 打开')
+  host.rt.closeEngine('room-1')
+  host.notifications.length = 0
+
+  // 重启是绕过“本次打开时排的 deadline”的唯一干净办法：新 adapter 只能从 openedAt
+  // 重推，这也正是真 host 里重启后的路径。
+  const journal = createJournal({ dir: runDir })
+  const reopenAt = at => journal.commit(() => [{
+    kind: 'gate.opened', gateId: 'G1', ask: [], binds: ['S0.md'], baseline: [], at,
+  }])
+
+  // 5h59m：还没到 6h，不许提醒。默认值若被 ?? 0 关死，这里会漏；若默认更短，这里会提前。
+  reopenAt(Date.now() - (6 * HOUR - 60_000))
+  const early = host.rt.openEngine('room-1', { dir: runDir })
+  await early.pump()
+  assert.equal(host.notifications.length, 0, '不到 6h 不许提醒')
+  host.rt.closeEngine('room-1')
+
+  // 过了 6h：恰好一条。
+  reopenAt(Date.now() - (6 * HOUR + 60_000))
+  const late = host.rt.openEngine('room-1', { dir: runDir })
+  await late.pump()
+  assert.equal(host.notifications.length, 1, '默认 6h 到点必须提醒')
+  assert.match(JSON.stringify(host.notifications[0]), /G1/)
+  await late.pump()
+  assert.equal(host.notifications.length, 1, '只提醒一次')
+  host.rt.closeEngine('room-1')
 })
