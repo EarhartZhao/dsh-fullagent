@@ -83,6 +83,7 @@ export function apply(state, entry) {
           id: node.id,
           kind: node.kind,
           owner: node.owner,
+          mode: node.mode,
           needs: [...node.needs],
           outputs: [...node.outputs],
           dod: node.dod,
@@ -138,6 +139,7 @@ export function apply(state, entry) {
       break
     }
     case EVENT.TASK_SPAWNED: {
+      const parent = entry.parentTaskId === undefined || entry.parentTaskId === null ? undefined : state.tasks[entry.parentTaskId]
       state.tasks[entry.taskId] = {
         id: entry.taskId,
         nodeId: entry.nodeId,
@@ -148,9 +150,15 @@ export function apply(state, entry) {
         workers: { active: 0, limit: entry.workersLimit ?? quotaOf(state).workersPerTask },
         mandate: entry.mandate ?? null,
         depth: entry.depth ?? 1,
+        mode: entry.mode ?? 'worker',
+        parentTaskId: entry.parentTaskId ?? null,
+        ...(entry.title === undefined ? {} : { title: entry.title }),
+        ...(entry.brief === undefined ? {} : { brief: entry.brief }),
         dialogs: 0,
         startedAt: at,
       }
+      // A worker occupies its parent's slot from spawn until its terminal report.
+      if (parent !== undefined) parent.workers.active = (parent.workers.active ?? 0) + 1
       state.inbox[entry.taskId] ??= []
       break
     }
@@ -170,7 +178,13 @@ export function apply(state, entry) {
         }
         task.updatedAt = at
         if (entry.reportKind === 'failed') task.error = entry.evidence ?? entry.reason ?? 'failed'
-        const reportedNode = state.nodes[task.nodeId]
+        // A worker's report is a fact about the worker, never about the node: the node
+        // only moves on its own task's report. The slot is free once it has reported.
+        if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
+          const parent = state.tasks[task.parentTaskId]
+          if (parent !== undefined) parent.workers.active = Math.max(0, (parent.workers.active ?? 0) - 1)
+        }
+        const reportedNode = task.parentTaskId !== null && task.parentTaskId !== undefined ? undefined : state.nodes[task.nodeId]
         if (reportedNode !== undefined) {
           if (entry.reportKind === 'blocked') reportedNode.blockedReason = entry.blockedReason ?? 'blocked_external'
           if (entry.reportKind === 'failed') reportedNode.blockedReason = 'failed'
@@ -248,6 +262,10 @@ export function apply(state, entry) {
         task.status = 'lost'
         task.stage = 'blocked'
         task.lostReason = entry.reason ?? 'session lost'
+        if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
+          const parent = state.tasks[task.parentTaskId]
+          if (parent !== undefined) parent.workers.active = Math.max(0, (parent.workers.active ?? 0) - 1)
+        }
       }
       const node = task === undefined ? undefined : state.nodes[task.nodeId]
       if (node !== undefined) {
@@ -265,6 +283,10 @@ export function apply(state, entry) {
         task.rebuiltFromSeq = entry.fromSeq
         delete task.lostReason
         state.quota.running = (state.quota.running ?? 0) + 1
+        if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
+          const parent = state.tasks[task.parentTaskId]
+          if (parent !== undefined) parent.workers.active = (parent.workers.active ?? 0) + 1
+        }
       }
       break
     }
@@ -502,10 +524,49 @@ export function activate(state, nodeId) {
     }))
   } else {
     events.push(make(EVENT.TASK_SPAWNED, {
-      taskId, nodeId, owner: node.owner, workersLimit: quotaOf(state).workersPerTask, depth: 1,
+      taskId, nodeId, owner: node.owner, workersLimit: quotaOf(state).workersPerTask,
+      depth: 1, mode: node.mode ?? 'worker', parentTaskId: null,
     }))
   }
   return result(events, { accepted: true, nodeId, ...(node.kind === 'gate' ? {} : { taskId }) })
+}
+
+// A manager task asks the engine for a worker. The engine owns the id and the quota;
+// the event is the only place the parent link lives, so replay rebuilds the same tree.
+export function spawnWorker(state, input = {}) {
+  const parentTaskId = String(input.taskId ?? input.parentTaskId ?? '')
+  const parent = state.tasks[parentTaskId]
+  if (parent === undefined) fail('IllegalTransition', `Unknown task "${parentTaskId}".`, { taskId: parentTaskId })
+  if (parent.mode !== 'manager') {
+    fail('IllegalTransition', `Task "${parentTaskId}" is not a manager; only a manager task can spawn workers.`, { taskId: parentTaskId, mode: parent.mode ?? null })
+  }
+  const quota = quotaOf(state)
+  const depth = (parent.depth ?? 1) + 1
+  if (depth > quota.depth) {
+    fail('DepthExceeded', `A worker of "${parentTaskId}" would be depth ${depth}; the limit is ${quota.depth}.`, { taskId: parentTaskId, depth, limit: quota.depth })
+  }
+  const active = parent.workers?.active ?? 0
+  const limit = parent.workers?.limit ?? quota.workersPerTask
+  if (active >= limit) {
+    fail('WorkerLimitExceeded', `Task "${parentTaskId}" already runs ${active} of ${limit} workers.`, { taskId: parentTaskId, active, limit })
+  }
+  // The id is the count of this parent's children, so a replayed log rebuilds the
+  // same ids in the same order instead of a random one.
+  const sequence = Object.values(state.tasks).filter(task => task.parentTaskId === parentTaskId).length + 1
+  const taskId = `${parentTaskId}#w${sequence}`
+  const make = nextEvent(state)
+  return result([make(EVENT.TASK_SPAWNED, {
+    taskId,
+    parentTaskId,
+    nodeId: parent.nodeId,
+    owner: parent.owner,
+    depth,
+    mode: 'worker',
+    workersLimit: quota.workersPerTask,
+    ...(input.title === undefined ? {} : { title: String(input.title) }),
+    ...(input.brief === undefined ? {} : { brief: String(input.brief) }),
+    at: now(input),
+  })], { accepted: true, taskId, depth, parentTaskId })
 }
 
 function knownTask(state, taskId) {
@@ -646,6 +707,38 @@ export function report(state, input = {}) {
     const make = nextEvent(state)
     return result(tagEvents([make(EVENT.NODE_REJECTED, { nodeId, taskId: input.taskId ?? null, attempted: 'task.reported', reason: 'gate-requires-human', code: 'GateNotSignable', at: now(input) })], input.id),
       { accepted: false, code: 'GateNotSignable' })
+  }
+  // A worker reports to its manager, not to the node: no DoD, no closure, no node
+  // transition. The relay effect tells the manager what came back.
+  if (task !== undefined && task.parentTaskId !== null && task.parentTaskId !== undefined) {
+    const make = nextEvent(state)
+    const parentTaskId = task.parentTaskId
+    if (kind === 'attention') {
+      const attention = input.attention ?? {}
+      const attentionId = `${task.id}:${state.seq + 1}`
+      const events = [
+        make(EVENT.TASK_REPORTED, { taskId: task.id, nodeId, parentTaskId, reportKind: 'attention', evidence: input.evidence ?? null, attention: { ...attention, id: attentionId }, at: now(input) }),
+        make(EVENT.ATTENTION_RAISED, { attentionId, taskId: task.id, nodeId, question: String(attention.question ?? ''), options: attention.options ?? [], reason: attention.reason ?? 'question', at: now(input) }),
+      ]
+      return result(tagEvents(events, input.id), { accepted: true, worker: true, attentionId })
+    }
+    const blockedReason = kind === 'blocked'
+      ? (input.blockedReason === 'external' ? 'blocked_external' : BLOCKED_REASONS.includes(input.blockedReason) ? input.blockedReason : BLOCKED_REASONS.includes(input.reason) ? input.reason : 'blocked_external')
+      : kind === 'failed' ? 'failed' : kind === 'handback' ? 'upstream' : undefined
+    const events = [make(EVENT.TASK_REPORTED, {
+      taskId: task.id,
+      nodeId,
+      parentTaskId,
+      reportKind: kind,
+      evidence: input.evidence ?? null,
+      artifacts: normalizeArtifacts(input.artifacts),
+      checks: normalizeChecks(input.checks),
+      forbidden: normalizeForbidden(input.forbidden),
+      ...(blockedReason === undefined ? {} : { blockedReason }),
+      reason: input.reason ?? null,
+      at: now(input),
+    })]
+    return result(tagEvents(events, input.id), { accepted: true, worker: true, ...(blockedReason === undefined ? {} : { blockedReason }) })
   }
   if (node.status !== 'active') fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; report needs it to be active.`, { nodeId, status: node.status })
   const make = nextEvent(state)
@@ -816,13 +909,43 @@ export function failRun(state, input = {}) {
   return result([nextEvent(state)(EVENT.RUN_FAILED, { reason: input.reason ?? 'failed', at: now(input) })], { accepted: true })
 }
 
+// A worker's result goes back as a short summary: enough for the manager to decide
+// continue / aggregate / escalate, short enough not to duplicate the report.
+const RELAY_WORDS = 100
+function oneLine(value, max = 400) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+}
+function relaySummary(entry) {
+  const parts = [`Worker ${entry.taskId} reported ${entry.reportKind}.`]
+  const summary = entry.evidence?.summary ?? (typeof entry.evidence === 'string' ? entry.evidence : undefined)
+  if (summary !== undefined && oneLine(summary) !== '') parts.push(`Summary: ${oneLine(summary)}`)
+  const artifacts = (Array.isArray(entry.artifacts) ? entry.artifacts : []).map(item => String(item?.path ?? '')).filter(path => path !== '')
+  if (artifacts.length > 0) parts.push(`Artifacts: ${artifacts.join(', ')}`)
+  if (entry.blockedReason !== undefined) parts.push(`Blocked: ${entry.blockedReason}`)
+  if (entry.reason !== undefined && entry.reason !== null) parts.push(`Reason: ${oneLine(entry.reason, 200)}`)
+  const words = parts.join(' ').split(/\s+/)
+  return words.length <= RELAY_WORDS ? words.join(' ') : `${words.slice(0, RELAY_WORDS).join(' ')}…`
+}
+
 // Effects are a pure projection of events; executing them is the adapter's job.
 export function effects(events = []) {
-  const out = { dispatch: [], notify: [], openGate: [], enqueue: [], redeliver: [], killSession: [] }
+  const out = { dispatch: [], notify: [], openGate: [], enqueue: [], redeliver: [], relay: [], killSession: [] }
   for (const entry of events) {
     switch (entry.kind) {
       case EVENT.TASK_SPAWNED:
-        out.dispatch.push({ taskId: entry.taskId, node: entry.nodeId, agentId: entry.owner, mode: entry.mode ?? 'worker' })
+        out.dispatch.push({
+          taskId: entry.taskId,
+          node: entry.nodeId,
+          agentId: entry.owner,
+          mode: entry.mode ?? 'worker',
+          parentTaskId: entry.parentTaskId ?? null,
+          depth: entry.depth ?? 1,
+        })
+        break
+      case EVENT.TASK_REPORTED:
+        if (entry.parentTaskId !== undefined && entry.parentTaskId !== null) {
+          out.relay.push({ parentTaskId: entry.parentTaskId, taskId: entry.taskId, kind: entry.reportKind, text: relaySummary(entry) })
+        }
         break
       case EVENT.GATE_OPENED:
         out.openGate.push({ gateId: entry.gateId, ask: entry.ask ?? [], binds: entry.binds ?? [], ifRejected: entry.ifRejected ?? [] })

@@ -79,6 +79,16 @@ export function install(rt) {
     return rt.engines.get(roomId)
   }
 
+  // Which engine run and task a session belongs to. The worker tools use it to prove
+  // they are inside an engine task, and to find the adapter that owns the parent.
+  function pipelineTaskOf(sessionId) {
+    for (const adapter of rt.engines.values()) {
+      const found = adapter.taskOfSession?.(sessionId)
+      if (found !== undefined) return { ...found, adapter }
+    }
+    return undefined
+  }
+
   // After a restart: a room whose materialized view exists gets its adapter back and
   // a pump, so a task that finished while the host was down is not lost.
   async function recoverEngines() {
@@ -100,5 +110,5 @@ export function install(rt) {
     if (room?.engine !== undefined) delete room.engine
   }
 
-  Object.assign(rt, { engines: rt.engines, openEngine, pipelineEngineOf, recoverEngines, closeEngine })
+  Object.assign(rt, { engines: rt.engines, openEngine, pipelineEngineOf, pipelineTaskOf, recoverEngines, closeEngine })
 }

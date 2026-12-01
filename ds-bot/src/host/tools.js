@@ -53,6 +53,63 @@ const AVATAR_PARAM = {
 }
 const WORKING_DIRECTORY_TOOL = 'working_directory'
 
+// The worker tools are not team tools: they are registered on one engine task
+// session by the adapter, never on a Bot's own or group session.
+function installWorkerTools(rt) {
+  const { ctx } = rt
+  const spawn = defineTool({
+    name: 'worker_spawn',
+    description: 'Ask the engine to start a worker for this manager task. The worker runs in its own folder and reports back to you. Only available inside an engine-driven task.',
+    parameters: {
+      title: { type: 'string', required: true, description: 'Short name for the worker task' },
+      brief: { type: 'string', required: true, description: 'What the worker must do, in one or two sentences' },
+    },
+    output,
+    async execute(args, exec) {
+      const found = rt.pipelineTaskOf?.(exec.agent?.id)
+      if (found === undefined) return JSON.stringify({ ok: false, code: 'NotEngineTask' })
+      const title = String(args?.title ?? '').trim()
+      const brief = String(args?.brief ?? '').trim()
+      if (title === '' || brief === '') return JSON.stringify({ ok: false, code: 'bot/invalid', message: 'worker_spawn needs a title and a brief.' })
+      const result = await found.adapter.requestWorker(found.engineTaskId, { title, brief })
+      return JSON.stringify(result)
+    },
+  })
+  const list = defineTool({
+    name: 'worker_list',
+    description: 'List the workers of this task and how many more it can start. Read-only. Only available inside an engine-driven task.',
+    parameters: {},
+    output,
+    async execute(_args, exec) {
+      const found = rt.pipelineTaskOf?.(exec.agent?.id)
+      if (found === undefined) return JSON.stringify({ ok: false, code: 'NotEngineTask' })
+      const info = found.adapter.workersOf(found.engineTaskId)
+      return JSON.stringify(info ?? { ok: false, code: 'NotEngineTask' })
+    },
+  })
+  const defs = [spawn, list]
+  rt.attachWorkerTools = async (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    let agent = ctx.get?.('agents')?.get?.(sessionId)
+    if (agent === undefined && typeof rt.resolveAgent === 'function') {
+      agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    }
+    if (agent === undefined || typeof agent.ctx?.tools?.register !== 'function') return false
+    let added = 0
+    for (const def of defs) {
+      try {
+        agent.ctx.tools.register(def)
+        added += 1
+      } catch (error) {
+        if (!/already registered/i.test(String(error?.message ?? error))) {
+          rt.warn('ds-bot: worker tool %s not added to %s: %s', def.name, sessionId, error)
+        }
+      }
+    }
+    return added > 0
+  }
+}
+
 export function install(rt) {
   const { ctx, state } = rt
   installBuiltinPacks(rt)
@@ -1361,6 +1418,11 @@ export function install(rt) {
   // the guard refuses the question and delegation tools in any Bot Session, and a
   // goal made there is blocked.
   ctx.tools.guard((exec) => {
+    // Task sessions are not Bot sessions, so this check sits before the early return:
+    // the worker tools must never be usable from anywhere but an engine task.
+    if ((exec.name === 'worker_spawn' || exec.name === 'worker_list') && rt.pipelineTaskOf?.(exec.agent?.id) === undefined) {
+      return 'worker_spawn and worker_list only work inside a task the engine started.'
+    }
     if (!rt.isBotSession(exec.agent?.id)) return undefined
     if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`
     // A room driven by the engine owns its goal materialized view; letting a Bot run
@@ -1387,6 +1449,7 @@ export function install(rt) {
     return DELEGATION_TOOLS.includes(exec.name) ? DELEGATION_REFUSAL : undefined
   })
   // Creation waits for this listener, so the Agent's first step already lacks the tool.
+  installWorkerTools(rt)
   ctx.on('agent/created', async ({ agent }) => {
     try {
       await rt.load()

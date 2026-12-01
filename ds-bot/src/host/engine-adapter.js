@@ -462,6 +462,8 @@ export function createEngineAdapter({
     const state = journal.state()
     const node = nodeOf(effect.node)
     if (node === undefined) throw new Error(`unknown node "${effect.node}"`)
+    const worker = effect.parentTaskId !== undefined && effect.parentTaskId !== null
+    const taskRecord = state.tasks[effect.taskId]
     const dispatcher = startTask ?? rt?.startTask
     if (typeof dispatcher !== 'function') {
       // A host without task dispatch (the seam harness) can still activate nodes;
@@ -484,41 +486,90 @@ export function createEngineAdapter({
     else if (typeof rt?.sessionOfRoom === 'function') sessionId = rt.sessionOfRoom(room)
     else sessionId = room?.id
     if (sessionId === undefined) throw new Error(`no Session for "${effect.agentId}"`)
-    const nodeDir = nodeDirOf(node.id)
-    mkdirSync(nodeDir, { recursive: true })
-    const brief = renderBrief({
-      pipeline: state.pipeline,
-      state,
-      node,
-      workDir: nodeDir,
-      artifacts: upstreamArtifacts(state, node),
-    })
-    const title = `[${effect.taskId}] ${node.id}`
-    const started = await dispatcher(sessionId, { title, brief, workdir: nodeDir })
+    // A worker writes in its own subdirectory: the parent's artifacts and the
+    // worker's partial output never share a folder.
+    const workdir = worker
+      ? join(nodeDirOf(node.id), 'workers', String(effect.taskId).replace(/[\\/]/g, '_'))
+      : nodeDirOf(node.id)
+    mkdirSync(workdir, { recursive: true })
+    const brief = worker
+      ? [
+          `You are a worker of manager task ${effect.parentTaskId} in node "${node.id}" (pipeline "${state.pipeline?.pipeline ?? ''}").`,
+          taskRecord?.title ? `Task: ${taskRecord.title}` : '',
+          taskRecord?.brief ? String(taskRecord.brief) : '',
+          `Work inside ${workdir}. Write only the files this task needs; the manager aggregates them.`,
+          'When done, end your turn with a short summary. The engine relays it to the manager.',
+        ].filter(Boolean).join('\n')
+      : renderBrief({
+          pipeline: state.pipeline,
+          state,
+          node,
+          workDir: workdir,
+          artifacts: upstreamArtifacts(state, node),
+        })
+    const title = worker ? `[${effect.taskId}] worker of ${effect.parentTaskId}` : `[${effect.taskId}] ${node.id}`
+    const started = await dispatcher(sessionId, { title, brief, workdir })
     const rtTaskId = started?.task?.id ?? started?.id ?? started
     dispatched.set(effect.taskId, {
       rtTaskId,
       nodeId: node.id,
+      botId: bot?.id ?? effect.agentId,
       sessionId: started?.sessionId ?? sessionId,
-      workDir: nodeDir,
+      workDir: workdir,
       title,
+      parentTaskId: worker ? effect.parentTaskId : null,
+      depth: effect.depth ?? 1,
+      mode: effect.mode ?? 'worker',
       at: now(),
     })
     saveMap()
+    // Every engine task session gets the worker tools; the tool itself refuses when
+    // the task is not a manager. Bot sessions never get them.
+    try {
+      await rt?.attachWorkerTools?.(started?.sessionId ?? sessionId)
+    } catch (error) {
+      log(`worker tools for ${effect.taskId} not attached: ${error?.message ?? error}`)
+    }
     return rtTaskId
+  }
+
+  // A worker's report goes back into the manager's own task session, as a message the
+  // manager reasons about next turn. The parent link is only in the engine's map.
+  async function relayToParent(effect) {
+    const parent = dispatched.get(effect.parentTaskId)
+    if (parent === undefined || parent.sessionId === undefined) {
+      log(`relay for ${effect.taskId} dropped: parent ${effect.parentTaskId} has no session`)
+      return
+    }
+    if (typeof rt?.deliver !== 'function') {
+      log(`relay for ${effect.taskId} dropped: the host has no deliver`)
+      return
+    }
+    try {
+      await rt.deliver({
+        toId: parent.botId,
+        sessionId: parent.sessionId,
+        role: 'task-report',
+        taskId: parent.rtTaskId,
+        text: effect.text,
+      })
+    } catch (error) {
+      log(`relay for ${effect.taskId} to ${effect.parentTaskId} failed: ${error?.message ?? error}`)
+    }
   }
 
   // A dispatch that throws must not leave the node active with a task nobody runs:
   // fold it into a failed report so the node shows up as blocked for a person.
   async function failNode(nodeId, taskId, reason) {
     try {
-      journal.commit((snapshot) => core.report(snapshot, {
+      const produced = journal.commit((snapshot) => core.report(snapshot, {
         nodeId,
         taskId,
         kind: 'failed',
         evidence: { reason: String(reason).slice(0, 500) },
         at: now(),
       }))
+      await runEffects(produced)
       notifyUser(`节点 ${nodeId} 没能派单：${String(reason).slice(0, 200)}`)
     } catch (error) {
       log(`marking ${taskId} failed after a dispatch error also failed: ${error?.message ?? error}`)
@@ -595,6 +646,7 @@ export function createEngineAdapter({
     for (const effect of fx.redeliver) {
       for (const message of effect.messages ?? []) log(`task ${effect.taskId} still needs "${message.text}" after rebuild`)
     }
+    for (const effect of fx.relay) await relayToParent(effect)
     for (const effect of fx.notify) notifyUser(effect.text)
     sync()
     await persist()
@@ -745,6 +797,48 @@ export function createEngineAdapter({
     if (node === undefined) return
     const task = state.tasks[mapping.taskId]
     if (task === undefined || !REPORTABLE_TASK.has(task.status)) return
+    // A worker reports to its manager: no node DoD, no closure, no node transition.
+    if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
+      const workdir = mapping.workDir ?? runDir
+      const artifacts = []
+      try {
+        const meta = JSON.parse(readFileSync(join(workdir, 'meta.json'), 'utf8'))
+        for (const item of Array.isArray(meta.artifacts) ? meta.artifacts : []) {
+          const artifactPath = String(item?.path ?? '').trim()
+          if (artifactPath === '') continue
+          const sha = hashFile(join(workdir, artifactPath))
+          if (sha !== undefined) artifacts.push({ path: artifactPath, sha256: sha })
+        }
+      } catch {
+        // a worker need not declare meta.json; its summary is still relayed
+      }
+      try {
+        const produced = journal.commit((snapshot) => core.report(snapshot, {
+          nodeId: node.id,
+          taskId: mapping.taskId,
+          kind: 'ready',
+          evidence: { task: mapping.rtTaskId, summary: event.summary ?? null },
+          artifacts,
+          at: now(),
+        }))
+        await runEffects(produced)
+      } catch (error) {
+        log(`worker report of ${mapping.taskId} failed: ${error?.message ?? error}`)
+        try {
+          const produced = journal.commit((snapshot) => core.report(snapshot, {
+            nodeId: node.id,
+            taskId: mapping.taskId,
+            kind: 'failed',
+            evidence: { code: error?.code ?? 'ReportFailed', reason: String(error?.message ?? error).slice(0, 500) },
+            at: now(),
+          }))
+          await runEffects(produced)
+        } catch (fallback) {
+          log(`marking worker ${mapping.taskId} failed also failed: ${fallback?.message ?? fallback}`)
+        }
+      }
+      return
+    }
     // Hashing and DoD scripts are slow IO: they run before the commit so the one
     // writer's critical section stays short and synchronous.
     const { dir, paths } = artifactListOf(node)
@@ -950,6 +1044,34 @@ export function createEngineAdapter({
     return { events: produced, view: sync() }
   }
 
+  // A lost worker is rebuilt through the same task id: generation+1, then dispatched
+  // again. Rebuilding must not create a second engine task for the same work.
+  async function rebuildLostTask(taskId) {
+    const state = journal.state()
+    const task = state.tasks[taskId]
+    if (task === undefined || task.status !== 'lost') return false
+    const produced = commit((snapshot) => core.rebuild(snapshot, { taskId, at: now() }))
+    if (produced.rebuilt !== true) return false
+    await runEffects(produced)
+    const rebuilt = journal.state().tasks[taskId]
+    if (rebuilt === undefined) return false
+    const effect = {
+      taskId,
+      node: rebuilt.nodeId,
+      agentId: rebuilt.owner,
+      mode: rebuilt.mode ?? 'worker',
+      parentTaskId: rebuilt.parentTaskId ?? null,
+      depth: rebuilt.depth ?? 1,
+    }
+    try {
+      await dispatchTask(effect)
+    } catch (error) {
+      log(`re-dispatch of rebuilt task ${taskId} failed: ${error?.message ?? error}`)
+      await scheduleRetry(effect, error)
+    }
+    return true
+  }
+
   // Restart recovery: a dispatched task whose Session is gone is marked lost, and the
   // pump rebuilds its inbox before dispatching anything new.
   async function recover() {
@@ -960,6 +1082,8 @@ export function createEngineAdapter({
       const alive = typeof rt?.taskById === 'function' ? rt.taskById(mapping.rtTaskId) : undefined
       if (alive !== undefined) continue
       commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason: 'session lost', at: now() }])
+      const lost = journal.state().tasks[taskId]
+      if (lost !== undefined && lost.parentTaskId !== null && lost.parentTaskId !== undefined) await rebuildLostTask(taskId)
     }
     await pump.pump()
     return sync()
@@ -970,10 +1094,35 @@ export function createEngineAdapter({
     for (const [taskId, mapping] of dispatched) {
       if (mapping.rtTaskId !== rtTaskId) continue
       commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason, at: now() }])
+      const lost = journal.state().tasks[taskId]
+      if (lost !== undefined && lost.parentTaskId !== null && lost.parentTaskId !== undefined) await rebuildLostTask(taskId)
       await pump.pump()
       return true
     }
     return false
+  }
+
+  // The worker_spawn tool calls `requestWorker`; the alias is the natural shape a
+  // host or a caller may expect from the core API's name.
+  const requestWorker = async (parentTaskId, input = {}) => {
+    try {
+      const produced = commit((snapshot) => core.spawnWorker(snapshot, {
+        taskId: parentTaskId,
+        title: input.title,
+        brief: input.brief,
+        at: now(),
+      }))
+      // The spawn committed outside a pump pass, so its dispatch effect is run here;
+      // a pump alone would only look at state and never see the new event's effect.
+      await runEffects(produced)
+      await pump.pump()
+      return { ok: true, taskId: produced.taskId, depth: produced.depth }
+    } catch (error) {
+      if (error?.code === 'WorkerLimitExceeded' || error?.code === 'DepthExceeded' || error?.code === 'IllegalTransition') {
+        return { ok: false, code: error.code, ...error.details }
+      }
+      throw error
+    }
   }
 
   const adapter = {
@@ -989,6 +1138,36 @@ export function createEngineAdapter({
     taskLost,
     view: () => sync(),
     journal,
+    // The host tools resolve an engine task session through this.
+    taskOfSession: sessionId => {
+      for (const [taskId, mapping] of dispatched) {
+        if (mapping.sessionId !== sessionId) continue
+        return { engineTaskId: taskId, roomId: room?.id, ...mapping }
+      }
+      return undefined
+    },
+    // worker_spawn commits the event and lets the pump dispatch; a quota refusal
+    // commits nothing, so no session is created for a rejected worker.
+    requestWorker,
+    spawnWorker: requestWorker,
+    workerSpawn: requestWorker,
+    workersOf: parentTaskId => {
+      const state = journal.state()
+      const parent = state.tasks[parentTaskId]
+      if (parent === undefined) return undefined
+      const limit = parent.workers?.limit ?? 0
+      const active = parent.workers?.active ?? 0
+      return {
+        taskId: parentTaskId,
+        mode: parent.mode ?? 'worker',
+        limit,
+        active,
+        remaining: Math.max(0, limit - active),
+        workers: Object.values(state.tasks)
+          .filter(task => task.parentTaskId === parentTaskId)
+          .map(task => ({ taskId: task.id, status: task.status, depth: task.depth, title: task.title ?? null })),
+      }
+    },
     dispose: () => {
       pump.dispose()
       unsubscribe?.()
