@@ -185,7 +185,7 @@ depth 3: N = R × (1 + T + T·W)
 | `gate.opened` | gate service | 待签 |
 | `gate.signed` | gate service | 签字 + bound |
 | `gate.rejected` | gate service | 驳回 + target + reason.code |
-| `gate.reopened` | gate service | hash 失配 |
+| `gate.reopened` | gate service | hash 失配；**撤销签字也走此 kind**（`reason: 'revoked'`，payload 带 `by`/`note`/`at`），不新增事件 |
 | `peer.message` | engine | 横向对话 |
 | `peer.closed` | engine | 对话结束（预算/达成） |
 | `quota.blocked` / `quota.released` | engine | 排队 |
@@ -424,10 +424,11 @@ core 只比对，不计算。
 
 | 情况 | 处理 |
 |---|---|
-| 签之前被改 | 重算 hash，卡片标注"工件已变更，请重新确认" |
-| 签之后被改 | gate 回 open，通知签字人"你签的那版被改了" + diff 摘要 |
+| 签之前被改 | 卡片置 `changed: true`，对应工件 `bound[].changed: true`，文案加"工件已变更，请重新确认"；用户**仍可签**，签的是**当前** hash（core 比对，卡片不算 hash） |
+| 签之后被改 | gate 回 open，通知签字人"你签的那版被改了" + diff 摘要，下游 stale，**恰好一条**通知 |
 
-不允许静默沿用旧签字。为防"一直有人在改导致卡片永远变更"，**以 gate.opened 时刻的 hash 为基线，变更按批次合并通知**，不做逐次弹窗。
+**基线是 `gate.opened` 时的 `baseline`，不是卡片渲染时的当前 hash**——否则永远判定"没变"。
+**合批**：同一 gate 连续变更只发一条通知（记 `lastNotifiedHash`），不逐次弹窗。不允许静默沿用旧签字。
 
 ### 8.5 `gate.ask` 必填「不批准的后果」（v1.1 新增）
 
@@ -448,6 +449,29 @@ core 只比对，不计算。
 | `wrong-target` | 选错了打回对象 |
 
 自由文本是**补充**，不是替代。
+
+### 8.7 撤销签字（回滚，M2 新增）
+
+**不新增事件 kind**，复用 `gate.reopened` 并带 `reason: 'revoked'`：
+
+```json
+{ "kind": "gate.reopened", "gateId": "G1", "reason": "revoked", "by": "human", "note": "…", "at": "…" }
+```
+
+1. **只能撤已签的 gate**（`gate.state === 'signed'`）；open 的 gate 没有签字可撤，抛 `IllegalTransition`，状态不动。
+2. `note` **必填**，沿用驳回的 `WEAK_NOTE` 拒收规则——撤销和驳回一样是重大动作，必须留原因。
+3. 撤销后：gate 回 `open`，`gate.decision` 置空，gate 节点及其**全部后代** stale（复用 `staleDownstream`），由 pump 重新派发。
+4. 通知**一次**，带被置为 stale 的节点数，不逐节点刷屏。
+5. 历史 `gate.signed` 事件**不删除**（事件溯源天然保留），`run.json` 重算后 gate 是 open。
+
+入口：`onGoalControl({ action: 'revoke' | 'gate-revoke', gateId, note })`。
+
+### 8.8 门禁超时提醒（M2 新增）
+
+- `gateTimeoutMs` 默认 **6h**，设 `0` 关闭。
+- `gate.opened` 到点提醒**一次**：含 gateId、已等多久、`ask` 条数、**被它挡住的节点数**。
+- 只提醒一次，不翻倍轰炸；签 / 驳 / 撤后清除该 gate 的提醒状态。
+- 到期处理进 pump 的 `timer` 分支——M1 里 gate 到点没有分支，等于静默丢弃。
 
 ---
 
@@ -556,19 +580,29 @@ Task Agent 之间必须经引擎中转（限流、审计、防死循环）。
 | 5 超时无进展 | `stalled` |
 | 只出数字 | `running` |
 
-### 11.4 面板
+### 11.4 面板（M2 定稿）
 
-首屏 ≤5 行：
+纯函数 `panel(state, { now })`，无 fs、无时钟、无 IO；`view().panel` 直接用它。面板是**投影**，每次从 journal 重算，不是第二个真相源。
 
+```js
+panel(state, { now }) -> {
+  head: { human: 2, blocked: 3, quota: 1, running: 9, budget: 0.41 | null },
+  line: '等你处理 2 · 卡住 3 · 配额排队 1 · 在跑 9 · 预算 41%',
+  groups: [{ id, title, count, tone, items: [{ nodeId, reason, waitingMs, downstream, at }] }],
+  folds: [{ root: 'G1', blockedCount: 4, items: [nodeId…] }]
+}
 ```
-等你处理 2 · 卡住 3 · 配额排队 1 · 在跑 9 · 预算 41%
-```
 
-- 同一根因不单列，折成"挡了 4 个"
-- "等你处理"按 **等待时长 × 下游节点数** 排序
-- 颜色三档：红 / 黄 / 灰
+| 规则 | 内容 |
+|---|---|
+| 分组 | `human` = `human_gate` + `human_decision`；`failed` = `failed` + `blocked_external`；`upstream` / `quota` / `stalled` 各自成组；`running` 只出数字 |
+| 文案 | `line` 固定顺序、固定分隔符 ` · `；`human == 0` 的组不出现；`budget == null` 时不出预算段（**不编造数字**） |
+| 排序 | 组内按 `waitingMs × (1 + downstream)` 降序，同分按 `nodeId` 字典序，保证可复现 |
+| 折叠 | `upstream` 同一根因只留一行，写"挡了 N 个"；`folds[].blockedCount` 是它挡住的节点数 |
+| tone | 含 `human_gate\|human_decision\|failed` → `red`；只有 `blocked_external\|quota\|stalled` → `yellow`；仅 `running` → `gray` |
+| 等待时长 | `apply()` 在节点状态每次变化时记 `node.since = entry.at`；`waitingMs = now - node.since`。事件不带 `at` 时 `since` 缺失，`waitingMs` 为 `null` 并排在组尾——**不许拿 `state.updatedAt` 或当前时间兜底**，那等于编造 |
 
-**验收**：20-Task run 闭眼测试，5 秒内说出"只有 G3 卡着，签了它 4 个节点会起来"。
+**验收**：20-Task fixture 断言 `line`、折叠数、排序、`tone`；闭眼测试 5 秒内说出"只有 G3 卡着，签了它 4 个节点会起来"。
 
 ---
 
