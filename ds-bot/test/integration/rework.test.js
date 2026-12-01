@@ -14,7 +14,8 @@ const NOTE = 'AC-18 判定口径与 PRD 6.2/8.2 冲突；补 12 个边界态（2
 const DEF = () => pipeline([
   work('S0', 'pm'),
   work('S1', 'dev', ['S0']),
-  gate('G1', ['S1']),
+  // G1 可以驳回 S1（验收不够），也可以驳回 S0（目标不对）——W4 要用第二种做“别的原因”。
+  gate('G1', ['S1'], { rejectTargets: ['S0', 'S1'] }),
   work('S2', 'pm', ['G1']),
 ])
 
@@ -102,5 +103,35 @@ test('[W3] 返工成功后 lastRejection 保留（审计），但后续的 brief
   const latest = String(tasksOf(host, 'S1').at(-1).brief)
   assert.ok(latest.includes(NEW_NOTE), '新驳回理由要出现')
   assert.ok(!latest.includes(NOTE), '上一轮的驳回理由不许残留')
+  adapter.dispose()
+})
+
+// 判据定稿：只有「紧接驳回之后那一轮」带理由（runtime.attempt === lastRejection.attempt + 1）。
+// 返工成功之后，再因别的原因重新激活，不许把旧驳回理由翻出来。
+test('[W4] 返工成功后因别的原因再激活：不带旧驳回理由，但 lastRejection 仍在', async (t) => {
+  const { w, host, adapter } = await startRun(t)
+  await deliver(w, host, adapter, 'S0', 'v1')
+  await deliver(w, host, adapter, 'S1', 'v1')
+  assert.equal(w.snapshot().gates.G1.state, 'open')
+
+  await adapter.onGoalControl({ action: 'reject', gateId: 'G1', target: 'S1', reasonCode: 'acceptance-missing', note: NOTE })
+  await adapter.pump()
+  assert.equal(w.snapshot().nodes.S1.attempt, 2, '驳回后是返工轮')
+  assert.ok(String(tasksOf(host, 'S1').at(-1).brief).includes(NOTE), '返工轮带理由（W2 已断言）')
+
+  await deliver(w, host, adapter, 'S1', 'v2')
+  assert.equal(nodeStatus(w.snapshot(), 'S1'), 'passed')
+  assert.equal(w.snapshot().gates.G1.state, 'open', '返工通过后门禁重新打开')
+
+  // 另一个原因：驳回 S0，S1 作为下游 stale，随后 S0 重跑、S1 第三次激活。
+  await adapter.onGoalControl({ action: 'reject', gateId: 'G1', target: 'S0', reasonCode: 'scope', note: '目标范围不对' })
+  await adapter.pump()
+  await deliver(w, host, adapter, 'S0', 'v2')
+  assert.equal(w.snapshot().nodes.S1.attempt, 3, 'S1 因上游变化重新激活到 attempt 3')
+
+  const brief = String(tasksOf(host, 'S1').at(-1).brief)
+  assert.doesNotMatch(brief, /rejected at gate/i, '不是紧接驳回的那一轮，不许带旧理由')
+  assert.ok(!brief.includes(NOTE), '旧的驳回原文不许残留')
+  assert.equal(w.snapshot().nodes.S1.lastRejection?.note, NOTE, 'lastRejection 仍保留作审计')
   adapter.dispose()
 })
