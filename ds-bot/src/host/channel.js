@@ -551,7 +551,7 @@ export function install(rt) {
           await rt.load()
           const roomId = String(body.roomId ?? '')
           const action = String(body.action ?? '')
-          const engine = rt.engineOf?.(roomId)
+          const engine = rt.pipelineEngineOf?.(roomId)
           if (engine !== undefined && ENGINE_CONTROL_ACTIONS.has(action)) {
             try {
               // The adapter records the decision; the pump then advances the run. A

@@ -30,7 +30,13 @@ function reasonOf(state, node) {
   if (node.status === 'passed') return undefined
   if (node.kind === 'gate') {
     const gate = state.gates?.[node.id]
-    if (gate?.state === 'open') return 'human_gate'
+    if (gate?.state === 'open') {
+      // Open is only "waiting for the user" when a decision would be accepted. A gate
+      // whose own upstream went stale is blocked by that upstream, not by the person.
+      const signable = node.status === 'active'
+        || (node.status === 'stale' && (node.needs ?? []).every(need => state.nodes?.[need]?.status === 'passed'))
+      return signable ? 'human_gate' : 'upstream'
+    }
     if (gate?.state === 'signed') return undefined
   }
   const reason = node.blockedReason ?? null

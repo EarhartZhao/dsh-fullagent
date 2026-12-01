@@ -69,7 +69,11 @@ export function install(rt) {
     })
   }
 
-  function engineOf(roomId) {
+  // Named apart from `rt.engineOf`, which DS Bot's local-agents module owns for
+  // "which CLI engine backs this model". Sharing the name let that module's
+  // assignment win, so the panel's gate buttons reached a string instead of an
+  // adapter — invisible until a real host installed both.
+  function pipelineEngineOf(roomId) {
     return rt.engines.get(roomId)
   }
 
@@ -94,5 +98,5 @@ export function install(rt) {
     if (room?.engine !== undefined) delete room.engine
   }
 
-  Object.assign(rt, { engines: rt.engines, openEngine, engineOf, recoverEngines, closeEngine })
+  Object.assign(rt, { engines: rt.engines, openEngine, pipelineEngineOf, recoverEngines, closeEngine })
 }

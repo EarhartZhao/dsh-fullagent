@@ -222,8 +222,16 @@ export function apply(state, entry) {
       if (node.kind === 'gate') {
         const gate = state.gates[entry.nodeId]
         if (gate !== undefined) {
-          gate.state = 'open'
           gate.decision = null
+          // Only the gate whose own signature stopped covering its files may be
+          // signed again. A downstream gate that merely went stale still waits for
+          // its upstream, so it must not present itself as open for a decision.
+          if (entry.target === undefined || entry.target === entry.nodeId) {
+            gate.state = 'open'
+          } else {
+            gate.state = 'closed'
+            gate.openedAt = null
+          }
         }
       }
       const task = node.taskId === undefined ? undefined : state.tasks[node.taskId]
