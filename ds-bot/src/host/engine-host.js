@@ -65,7 +65,9 @@ export function install(rt) {
       ...(options.root === undefined ? {} : { root: options.root }),
       ...(options.toolsDir === undefined ? {} : { toolsDir: options.toolsDir }),
       save: () => rt.save(),
-      gateTimeoutMs: options.gateTimeoutMs ?? 0,
+      // No default here: the adapter's own default (6h) is the documented one, and
+      // passing 0 would silently turn the gate reminder off in every real host.
+      ...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
     })
   }
 
