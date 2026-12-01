@@ -220,6 +220,11 @@ export function createEngineAdapter({
     // no failed dispatch yet
   }
   // Gates already reminded once; a decision clears the entry so a later open can remind again.
+  // Managers whose seat ended while workers were still running. Their relay wakes a
+  // fresh round with the accumulated summaries; the engine task id never changes.
+  const waitingManagers = new Map()
+  const pendingRelays = new Map()
+  const renewedManagers = new Set()
   const gateReminders = new Set()
   // Gate id -> the deadline armed when it opened. The adapter clock and the journal
   // clock are the same in production; keeping the moment here also makes the delay
@@ -501,7 +506,10 @@ export function createEngineAdapter({
       ? join(nodeDirOf(node.id), 'workers', String(effect.taskId).replace(/[\\/]/g, '_'))
       : nodeDirOf(node.id)
     mkdirSync(workdir, { recursive: true })
-    const brief = worker
+    // A nested manager is a spawned task too, but it still gets the manager brief:
+    // what makes it a manager is `mode`, not where the dispatch came from.
+    const managerTask = (effect.mode ?? node.mode) === 'manager'
+    const brief = worker && !managerTask
       ? [
           `You are a worker of manager task ${effect.parentTaskId} in node "${node.id}" (pipeline "${state.pipeline?.pipeline ?? ''}").`,
           taskRecord?.title ? `Task: ${taskRecord.title}` : '',
@@ -516,8 +524,12 @@ export function createEngineAdapter({
           workDir: workdir,
           artifacts: upstreamArtifacts(state, node),
         })
+    const continuation = Array.isArray(effect.continuation) ? effect.continuation : undefined
+    const finalBrief = continuation === undefined
+      ? brief
+      : `${brief}\n\nYour earlier turn in this manager task ended while its workers were still running. Their results are now in:\n${continuation.map((text, index) => `${index + 1}. ${text}`).join('\n')}\nNow aggregate them into exactly these files yourself: ${node.outputs.join(', ')} and end your turn. If a worker failed, decide whether to spawn a replacement or report the failure upstream.`
     const title = worker ? `[${effect.taskId}] worker of ${effect.parentTaskId}` : `[${effect.taskId}] ${node.id}`
-    const started = await dispatcher(sessionId, { title, brief, workdir })
+    const started = await dispatcher(sessionId, { title, brief: finalBrief, workdir })
     const rtTaskId = started?.task?.id ?? started?.id ?? started
     dispatched.set(effect.taskId, {
       rtTaskId,
@@ -547,25 +559,71 @@ export function createEngineAdapter({
   // A worker's report goes back into the manager's own task session, as a message the
   // manager reasons about next turn. The parent link is only in the engine's map.
   async function relayToParent(effect) {
-    const parent = dispatched.get(effect.parentTaskId)
-    if (parent === undefined || parent.sessionId === undefined) {
-      log(`relay for ${effect.taskId} dropped: parent ${effect.parentTaskId} has no session`)
+    const parentId = effect.parentTaskId
+    const pending = pendingRelays.get(parentId) ?? []
+    pending.push(String(effect.text ?? ''))
+    pendingRelays.set(parentId, pending)
+    const state = journal.state()
+    const activeChildren = Object.values(state.tasks)
+      .filter(child => child.parentTaskId === parentId && ['queued', 'working', 'lost'].includes(child.status))
+    // While any child still runs, this summary only waits in the batch: waking the
+    // manager once per worker would make it aggregate incomplete output.
+    if (activeChildren.length > 0) return
+    const parentTask = state.tasks[parentId]
+    if (parentTask === undefined) {
+      pendingRelays.delete(parentId)
+      waitingManagers.delete(parentId)
       return
     }
-    if (typeof rt?.deliver !== 'function') {
-      log(`relay for ${effect.taskId} dropped: the host has no deliver`)
+    const waiting = waitingManagers.get(parentId)
+    if (waiting === undefined) {
+      // The manager's seat is still alive: deliver the batch as one message.
+      const parent = dispatched.get(parentId)
+      if (parent === undefined || parent.sessionId === undefined) {
+        log(`relay for ${effect.taskId} dropped: parent ${parentId} has no session`)
+        pendingRelays.delete(parentId)
+        return
+      }
+      if (typeof rt?.deliver !== 'function') {
+        log(`relay for ${effect.taskId} dropped: the host has no deliver`)
+        pendingRelays.delete(parentId)
+        return
+      }
+      try {
+        await rt.deliver({
+          toId: parent.botId,
+          sessionId: parent.sessionId,
+          role: 'task-report',
+          taskId: parent.rtTaskId,
+          text: pending.join('\n'),
+        })
+        pendingRelays.delete(parentId)
+      } catch (error) {
+        log(`relay for ${effect.taskId} to ${parentId} failed: ${error?.message ?? error}`)
+      }
       return
+    }
+    // The seat that spawned the workers has ended: continue the same manager task
+    // under the same engine task id. One continuation per waiting epoch.
+    if (renewedManagers.has(parentId)) return
+    if (pending.length === 0) return
+    renewedManagers.add(parentId)
+    waitingManagers.delete(parentId)
+    pendingRelays.delete(parentId)
+    const continuationEffect = {
+      taskId: parentId,
+      node: waiting.nodeId,
+      agentId: waiting.agentId,
+      mode: 'manager',
+      parentTaskId: parentTask.parentTaskId ?? null,
+      depth: parentTask.depth ?? 1,
+      continuation: [...pending],
     }
     try {
-      await rt.deliver({
-        toId: parent.botId,
-        sessionId: parent.sessionId,
-        role: 'task-report',
-        taskId: parent.rtTaskId,
-        text: effect.text,
-      })
+      await dispatchTask(continuationEffect)
     } catch (error) {
-      log(`relay for ${effect.taskId} to ${effect.parentTaskId} failed: ${error?.message ?? error}`)
+      log(`continuation of ${parentId} failed: ${error?.message ?? error}`)
+      await scheduleRetry(continuationEffect, error)
     }
   }
 
@@ -813,12 +871,17 @@ export function createEngineAdapter({
     // only once every child is done does the next completion count. A manager that
     // never split (zero workers) reports normally.
     if (task.parentTaskId === null || task.parentTaskId === undefined) {
+      // The round just ended: a later completion may start a new continuation cycle.
+      renewedManagers.delete(task.id)
       const waiting = Object.values(state.tasks)
         .filter(child => child.parentTaskId === task.id && ['queued', 'working', 'lost'].includes(child.status))
       if (waiting.length > 0) {
+        waitingManagers.set(task.id, { nodeId: task.nodeId, agentId: task.owner })
         log(`manager ${task.id} waits for ${waiting.length} worker(s): ${waiting.map(child => child.id).join(', ')}`)
         return
       }
+      waitingManagers.delete(task.id)
+      pendingRelays.delete(task.id)
     }
     // A worker reports to its manager: no node DoD, no closure, no node transition.
     if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
