@@ -808,6 +808,18 @@ export function createEngineAdapter({
     if (node === undefined) return
     const task = state.tasks[mapping.taskId]
     if (task === undefined || !REPORTABLE_TASK.has(task.status)) return
+    // A manager that still has running or lost workers has not delivered anything yet:
+    // its turn ending is a wait, not a report. The worker relay wakes it to continue;
+    // only once every child is done does the next completion count. A manager that
+    // never split (zero workers) reports normally.
+    if (task.parentTaskId === null || task.parentTaskId === undefined) {
+      const waiting = Object.values(state.tasks)
+        .filter(child => child.parentTaskId === task.id && ['queued', 'working', 'lost'].includes(child.status))
+      if (waiting.length > 0) {
+        log(`manager ${task.id} waits for ${waiting.length} worker(s): ${waiting.map(child => child.id).join(', ')}`)
+        return
+      }
+    }
     // A worker reports to its manager: no node DoD, no closure, no node transition.
     if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
       const workdir = mapping.workDir ?? runDir

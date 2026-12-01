@@ -22,9 +22,14 @@ const inside = (parent, child) => {
 // every path creates an adapter through it.
 export function validateEnginePaths(room, options = {}) {
   if (room === undefined) return 'Unknown group chat'
-  if (options.dir !== undefined) {
-    if (room.workDir === undefined) return 'This group has no folder, so a custom run directory is not allowed.'
-    if (!inside(room.workDir, String(options.dir))) return 'The run directory must stay inside the group folder.'
+  // Without a folder the run would fall back to the DSH data directory, which the
+  // host refuses when it starts the task; refuse here instead of waiting out three
+  // dispatch retries.
+  if (room.workDir === undefined || String(room.workDir).trim() === '') {
+    return 'This group has no folder. An engine run must live inside the group folder; set a folder for the group first.'
+  }
+  if (options.dir !== undefined && !inside(room.workDir, String(options.dir))) {
+    return 'The run directory must stay inside the group folder.'
   }
   if (options.root !== undefined && !inside(PLUGIN_ROOT, String(options.root))) return 'root must stay inside the DS Bot checkout.'
   if (options.toolsDir !== undefined && !inside(PLUGIN_ROOT, String(options.toolsDir))) return 'toolsDir must stay inside the DS Bot checkout.'
@@ -93,7 +98,9 @@ export function install(rt) {
   // a pump, so a task that finished while the host was down is not lost.
   async function recoverEngines() {
     for (const room of Object.values(rt.state?.rooms ?? {})) {
-      if (room?.engine === undefined) continue
+      // A run without a group folder cannot dispatch anything; skip it instead of
+      // re-arming an adapter that can only fail.
+      if (room?.engine === undefined || room?.workDir === undefined) continue
       try {
         await openEngine(room.id).recover()
       } catch (error) {
