@@ -52,6 +52,11 @@ const AVATAR_PARAM = {
   description: 'Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized.',
 }
 const WORKING_DIRECTORY_TOOL = 'working_directory'
+// Tools an engine task must not reach: it is a background seat the engine owns. The
+// worker tools are separate: only a manager gets those (checked in the guard).
+const ENGINE_TASK_DENIED = new Set([
+  'group_goal', 'ask_user', 'ask_user_question', 'show_view', 'browser_handoff', 'request_secret',
+])
 
 // The worker tools are not team tools: they are registered on one engine task
 // session by the adapter, never on a Bot's own or group session.
@@ -1418,10 +1423,18 @@ export function install(rt) {
   // the guard refuses the question and delegation tools in any Bot Session, and a
   // goal made there is blocked.
   ctx.tools.guard((exec) => {
-    // Task sessions are not Bot sessions, so this check sits before the early return:
-    // the worker tools must never be usable from anywhere but an engine task.
-    if ((exec.name === 'worker_spawn' || exec.name === 'worker_list') && rt.pipelineTaskOf?.(exec.agent?.id) === undefined) {
-      return 'worker_spawn and worker_list only work inside a task the engine started.'
+    // Task sessions are not Bot sessions, so the engine-task rules sit before the early
+    // return: the worker tools must never be usable from anywhere but an engine task,
+    // and an engine task has nobody to ask, nothing to schedule and no browser to hand.
+    const engineTask = rt.pipelineTaskOf?.(exec.agent?.id)
+    if (exec.name === 'worker_spawn' || exec.name === 'worker_list') {
+      if (engineTask === undefined) return 'worker_spawn and worker_list only work inside a task the engine started.'
+      if (engineTask.mode !== 'manager') return 'Only the manager task of a node can use worker_spawn and worker_list.'
+    }
+    if (engineTask !== undefined) {
+      if (ENGINE_TASK_DENIED.has(exec.name) || exec.name.startsWith('task_') || exec.name.startsWith('schedule_')) {
+        return `An engine task cannot use ${exec.name}. The engine dispatches its own tasks; there is no user, browser or schedule here.`
+      }
     }
     if (!rt.isBotSession(exec.agent?.id)) return undefined
     if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`

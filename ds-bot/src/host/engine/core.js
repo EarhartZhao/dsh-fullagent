@@ -84,6 +84,7 @@ export function apply(state, entry) {
           kind: node.kind,
           owner: node.owner,
           mode: node.mode,
+          sandbox: node.sandbox ?? null,
           needs: [...node.needs],
           outputs: [...node.outputs],
           dod: node.dod,
@@ -919,6 +920,8 @@ function relaySummary(entry) {
   const artifacts = (Array.isArray(entry.artifacts) ? entry.artifacts : []).map(item => String(item?.path ?? '')).filter(path => path !== '')
   if (artifacts.length > 0) parts.push(`Artifacts: ${artifacts.join(', ')}`)
   if (entry.blockedReason !== undefined) parts.push(`Blocked: ${entry.blockedReason}`)
+  const error = entry.evidence?.error
+  if (error !== undefined && error !== null) parts.push(`Error: ${oneLine(error, 300)}`)
   if (entry.reason !== undefined && entry.reason !== null) parts.push(`Reason: ${oneLine(entry.reason, 200)}`)
   const words = parts.join(' ').split(/\s+/)
   return words.length <= RELAY_WORDS ? words.join(' ') : `${words.slice(0, RELAY_WORDS).join(' ')}…`

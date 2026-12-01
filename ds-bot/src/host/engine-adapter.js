@@ -393,6 +393,24 @@ export function createEngineAdapter({
     return model
   }
 
+  // Engine tasks run confined by default. The fence is DSH's: the session's cwd is the
+  // workspace-write root, and that cwd is the task's workdir, so a worker can write its
+  // own folder and nothing else. A node may ask for a different preset explicitly; a
+  // wider one is written to the log with the node that asked.
+  async function applyTaskSandbox(node, taskId, sessionId) {
+    const wanted = node.sandbox ?? 'workspace-write'
+    if (typeof rt?.setSessionPreset !== 'function') {
+      log(`no per-session permission service: ${taskId} keeps its Bot preset`)
+      return
+    }
+    try {
+      await rt.setSessionPreset(sessionId, wanted)
+      if (node.sandbox !== undefined) log(`node ${node.id} asks for sandbox ${wanted}; ${taskId} runs with it`)
+    } catch (error) {
+      log(`sandbox ${wanted} for ${taskId} not applied: ${error?.message ?? error}`)
+    }
+  }
+
   async function persist() {
     if (save !== undefined) await save()
     else await rt?.save?.()
@@ -549,6 +567,7 @@ export function createEngineAdapter({
     }
     const rtTaskId = started?.task?.id ?? started?.id ?? started
     const nextSessionId = started?.sessionId ?? sessionId
+    await applyTaskSandbox(node, effect.taskId, nextSessionId)
     // A continuation or a rebuild replaces the seat for the same engine task. The
     // replaced host ids are retired so their late events cannot report for the new one.
     const previous = dispatched.get(effect.taskId)

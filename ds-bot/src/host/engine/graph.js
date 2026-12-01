@@ -4,6 +4,9 @@
 import { fail } from './events.js'
 
 export const KINDS = Object.freeze(['work', 'review', 'gate'])
+// The three permission presets DSH offers. Engine tasks default to workspace-write;
+// a node may ask for another, and asking for a wider one is logged by the adapter.
+export const SANDBOX_MODES = Object.freeze(['read-only', 'workspace-write', 'danger-full-access'])
 export const DEFAULT_QUOTA = Object.freeze({ tasksPerAgent: 20, workersPerTask: 4, depth: 3, globalRunning: 8 })
 export const TASKS_MAX = 200
 export const DEFAULT_FORBIDDEN = 'no-upstream-mutation'
@@ -188,11 +191,16 @@ export function parse(def) {
         fail('ForbiddenUnregistered', `Node "${id}" uses unregistered forbidden rule "${entry.rule}". Register it under forbiddenRegistry.`, { node: id, rule: entry.rule })
       }
     }
+    const sandbox = text(raw.sandbox)
+    if (sandbox !== '' && !SANDBOX_MODES.includes(sandbox)) {
+      fail('IllegalGraph', `Node "${id}" has unknown sandbox "${sandbox}"; use one of ${SANDBOX_MODES.join(', ')}.`, { node: id, sandbox })
+    }
     const node = {
       id,
       kind,
       owner,
       mode: text(raw.mode ?? (kind === 'gate' ? 'gate' : 'worker')),
+      ...(sandbox === '' ? {} : { sandbox }),
       needs,
       outputs: cleanNames(raw.outputs, 'outputs'),
       dod: { machine, forbidden },

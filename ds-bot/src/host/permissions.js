@@ -149,5 +149,14 @@ export function install(rt) {
     return true
   }
 
-  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, cleanRoomPermission, setRoomPermission })
+  // Force one preset on one Session, regardless of what its Bot or group chose. The
+  // engine owns its task Sessions and must be able to confine them even when the Bot
+  // runs with danger-full-access. Unlike setPermission this changes no stored setting.
+  async function setSessionPreset(sessionId, name) {
+    const wanted = checkPreset(name, 'an engine task\'s')
+    await setPreset(sessionId, wanted)
+    return wanted
+  }
+
+  Object.assign(rt, { permissionCatalog, applyPermission, setPermission, cleanRoomPermission, setRoomPermission, setSessionPreset })
 }
