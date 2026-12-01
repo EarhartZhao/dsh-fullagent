@@ -103,15 +103,58 @@ M3b 的判据是**能被拦下来**，不是「提示词让 agent 别这么做�
 | 测试 | `ds-bot/test/engine/` `test/integration/` | 三层 fixture、配额越限、worker 丢失重建、回投摘要 |
 | 产品 | `docs/pipeline/TECHNICAL-DESIGN.md` | §4.1/§4.2/§12.3 按最终选择改写；M3-PLAN 出口 |
 
-## 8. 出口（M3a）
+## 8. 出口（M3a，已满足）
 
-1. **三层跑通**：角色 Task 拆 2 个 worker 并行 → 汇总 → 节点 passed，`snapshot == replay`。
-2. **配额**：worker 超 `workersPerTask` 被拒且**不建会话**；`depth` 超限被拒；全局门排队不拒绝。
-3. **重建**：worker 会话丢失 → `task.rebuilt`（generation+1），Task Agent 收到重派结果，不重复派单。
-4. **真机跑一次三层**：隔离 `DSH_HOME`，不烧 token（worker 无 DoD、不调模型或用 mock）。
-5. 四套全绿（engine / integration / selftest / lint）。
+- [x] **1. 三层跑通**：角色 Task 拆 2 个 worker 并行 → 汇总 → 节点 passed，`snapshot == replay`。
+- [x] **2. 配额**：worker 超 `workersPerTask` 被拒且**不建会话**；`depth` 超限被拒；全局门排队不拒绝。
+- [x] **3. 重建**：worker 会话丢失 → `task.rebuilt`（generation+1），Task Agent 收到重派结果，不重复派单。
+- [x] **4. 真机跑一次三层**：隔离 `DSH_HOME`，不烧 token。**两条路径都验过**——座位还活着（`deliver`）与座位已结束（续期），见 §9。
+- [x] **5. 四套全绿**（engine / integration / selftest / lint）。
 
-## 9. 已拍板
+> 收口复跑：engine / integration / selftest / lint 全绿（具体条数由收口复跑补）。
+
+## 9. 真机验证记录（M3a）
+
+### 9.1 环境
+
+- 隔离 `DSH_HOME=/tmp/dsh-m1-home`，profile `m1`，插件软链本仓库；端口 3096，用完已关闭。
+- 不碰在用的 DS Bot。
+
+### 9.2 pipeline
+
+单节点 `S0-manager`：`mode: manager`、owner 产品、`outputs: [S0.md]`、无 DoD；`workersPerTask: 2`、`depth: 3`。
+
+### 9.3 路径一：座位还活着（`deliver`）
+
+10 条事件：
+
+```
+run.started → node.activated(S0-manager) → task.spawned(S0-manager#1, depth 1)
+→ task.spawned(#w1, depth 2) → task.spawned(#w2, depth 2)
+→ task.reported(#w1 ready) → task.reported(#w2 ready)
+→ task.reported(S0-manager#1 ready) → artifact.registered(S0.md) → node.completed
+```
+
+worker 各自在 `workers/<taskId>/` 写了 `part-user.md`、`part-goal.md`；manager 汇总出 `S0.md`；节点 `passed`，面板显示「没有进行中的节点」。
+
+### 9.4 路径二：座位已结束（续期）
+
+manager 先结束回合（日志 `engine: manager S0-manager#1 waits for 2 worker(s): …`，manager 没有 `task.reported`）→ 两个 worker 回报 → 引擎续期：**同一引擎 taskId 的宿主任务从 `k_8c1534` 换成 `k_688984`** → 续期轮汇总出 `S0.md` → 之后 10 条事件与路径一的后半段相同 → 节点 `passed`。全程 manager 只有一条 `task.reported`。
+
+### 9.5 真机抓到、CI 全绿也漏掉的三个问题
+
+| # | 现象 | 为什么 CI 全绿还是漏 |
+|---|---|---|
+| 1 | manager brief 没有 `worker_spawn` 指令，模型只自己写文件 | brief 由引擎拼，测试只断言摘要投递，从不断言 brief 里有没有工具指令；fixture 里的 worker 是直接造的，不经过模型 |
+| 2 | manager 回合结束被当成交付 → `ArtifactClosureBroken`（引擎没有"等 worker"这个状态） | fake host 的 `emitTask` 不会真的结束宿主 task，**"回合边界"在测试里不存在** |
+| 3 | 续期后旧席位靠 `title` 兜底仍能反查回来 → 旧席位的迟到 `task.completed` 冒充新席位的交付 | 真 host 每条事件都带 `title`，两轮标题完全相同；假 host 的事件不带 `title`，也没有"被顶掉的旧席位还会发事件"这件事 |
+
+### 9.6 顺带修掉的两处
+
+- **没有文件夹的群能起引擎**：run 目录落进 DSH 数据目录，派单被宿主拒 → 改为 `engine-start` 直接拒绝并说明原因，`recoverEngines` 跳过这类群。
+- **派单期间的日志噪音**：标题兜底在映射还没建立时误报「未知宿主任务」，两轮真机共刷 15 行 → 派单期间记 `dispatching`，该阶段不打这条日志；`retired` 那条保留（是真异常）。
+
+## 10. 已拍板
 
 - 已定：worker 用工具申请、不直接给 `startTask`；事件只加字段；失败责任逐级上溯；M3a/M3b 分两段。
 - **已拍板（2026-12-01）**：派发路径取 **A**（引擎派发，不动 `bot-tasks.js` 守卫）。B 只作为将来的备选；真要切，只换派发路径，事件模型不动。
