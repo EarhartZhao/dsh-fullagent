@@ -14,13 +14,17 @@ jobs:
         with:
           node-version: 22
       # The engine core imports no DSH package, so these suites need no install.
-      - name: engine contract (28)
+      - name: engine contract
         run: npm run test:engine
         working-directory: ds-bot
-      - name: integration chains (6)
+      - name: integration chains
         run: npm run test:integration
         working-directory: ds-bot
       - name: DoD scripts selftest
         run: node tools/selftest.mjs
       - name: replay the full pipeline
         run: node tools/smoke-pipeline.mjs
+      # Not here: `npm test` (the harness suite). It imports DSH packages through
+      # test/harness-resolve.mjs, which needs a DeepSeek Harness checkout this runner
+      # has none of, so a step here would fail for the environment rather than the code.
+      # Run it where a harness exists: DSH_HARNESS=/path/to/dsh npm test.
