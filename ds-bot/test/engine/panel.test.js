@@ -244,3 +244,30 @@ test('[P8] gate 标着 open 但上游没过：算 upstream，不算等你签', (
   assert.equal(groupOf(view, 'human').count, 0)
   assert.ok(groupOf(view, 'upstream').items.some(item => item.nodeId === 'G2'))
 })
+
+// 真项目 G1 打回后：目标节点 S1 变成 active（正在重跑），它的 23 个下游 stale 各自成了
+// 根（blockedCount:1），面板上没有任何一行能说清「S1 挡了多少」。根因必须沿 needs
+// 找最近一个「还没通过」的祖先，而不是只认带 blockedReason 的祖先。
+test('[P9] 目标节点 active 时，下游仍折叠到它：一行 root + blockedCount', () => {
+  const nodes = [
+    node('S0', { status: 'passed', reason: null, wait: 30 * MIN }),
+    node('S1', { status: 'active', reason: null, needs: ['S0'], wait: 10 * MIN }),
+    node('S2', { status: 'stale', reason: 'upstream', needs: ['S1'], wait: 10 * MIN }),
+    node('S3', { status: 'stale', reason: 'upstream', needs: ['S2'], wait: 10 * MIN }),
+    node('S4', { status: 'stale', reason: 'upstream', needs: ['S1'], wait: 10 * MIN }),
+  ]
+  const view = panel(stateOf(nodes, { running: 1 }), { now: NOW })
+
+  assert.equal(groupOf(view, 'upstream').count, 3, 'upstream 组仍是 3 个节点')
+  assert.deepEqual(view.folds, [{ root: 'S1', blockedCount: 3, items: ['S2', 'S3', 'S4'] }], '只有一行，根因是 S1')
+  assert.deepEqual(view.folds[0].items.slice().sort(), ['S2', 'S3', 'S4'])
+
+  // 反面：没有「还没通过」的祖先时，不该凭空折出一个根。
+  const passed = panel(stateOf([
+    node('S0', { status: 'passed', reason: null, wait: 30 * MIN }),
+    node('S1', { status: 'passed', reason: null, needs: ['S0'], wait: 20 * MIN }),
+    node('S2', { status: 'pending', reason: null, needs: ['S1'], wait: 20 * MIN }),
+  ], { running: 0 }), { now: NOW })
+  assert.equal(groupOf(passed, 'upstream').count, 0)
+  assert.deepEqual(passed.folds, [])
+})
