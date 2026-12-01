@@ -157,7 +157,8 @@ export function apply(state, entry) {
         dialogs: 0,
         startedAt: at,
       }
-      // A worker occupies its parent's slot from spawn until its terminal report.
+      // A worker occupies its parent's slot from spawn until its terminal report
+      // (queued/working/lost count; any report releases it).
       if (parent !== undefined) parent.workers.active = (parent.workers.active ?? 0) + 1
       state.inbox[entry.taskId] ??= []
       break
@@ -262,10 +263,8 @@ export function apply(state, entry) {
         task.status = 'lost'
         task.stage = 'blocked'
         task.lostReason = entry.reason ?? 'session lost'
-        if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
-          const parent = state.tasks[task.parentTaskId]
-          if (parent !== undefined) parent.workers.active = Math.max(0, (parent.workers.active ?? 0) - 1)
-        }
+        // A lost worker keeps its slot: it is waiting for its rebuild, and releasing
+        // it here would let the manager over-spawn before that rebuild takes it back.
       }
       const node = task === undefined ? undefined : state.nodes[task.nodeId]
       if (node !== undefined) {
@@ -283,10 +282,8 @@ export function apply(state, entry) {
         task.rebuiltFromSeq = entry.fromSeq
         delete task.lostReason
         state.quota.running = (state.quota.running ?? 0) + 1
-        if (task.parentTaskId !== null && task.parentTaskId !== undefined) {
-          const parent = state.tasks[task.parentTaskId]
-          if (parent !== undefined) parent.workers.active = (parent.workers.active ?? 0) + 1
-        }
+        // The slot was never released on TASK_LOST, so the rebuild must not take it
+        // again either: the pair cancels out and the count stays exact.
       }
       break
     }

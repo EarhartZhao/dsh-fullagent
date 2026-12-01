@@ -1149,8 +1149,6 @@ export function createEngineAdapter({
     // worker_spawn commits the event and lets the pump dispatch; a quota refusal
     // commits nothing, so no session is created for a rejected worker.
     requestWorker,
-    spawnWorker: requestWorker,
-    workerSpawn: requestWorker,
     workersOf: parentTaskId => {
       const state = journal.state()
       const parent = state.tasks[parentTaskId]
