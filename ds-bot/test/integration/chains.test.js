@@ -18,6 +18,8 @@ const report = (w, nodeId) => w.attempt(() => w.core.report(w.snapshot(), {
   checks: [{ id: 'artifact-exists', exitCode: 0 }],
 }))
 
+// M1 的这几条用 harness 的 tick 时钟建 journal，adapter 读真实时钟；门禁超时会让
+// gate 看起来「已过期」。超时行为由 gates-m2.test.js 用统一时钟专门覆盖，这里关掉。
 async function runToGate(t) {
   const def = pipeline([work('S0', 'pm'), gate('G1', ['S0']), work('S1', 'dev', ['G1'])])
   const w = await world(t, def)
@@ -26,7 +28,7 @@ async function runToGate(t) {
   w.attempt(() => w.core.activate(w.snapshot(), 'G1'))
   assert.equal(w.snapshot().gates.G1.state, 'open')
   const host = createFakeHost({ dir: w.dir })
-  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir })
+  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, gateTimeoutMs: 0 })
   return { def, w, host, adapter }
 }
 
@@ -42,6 +44,9 @@ test('[I1] 引擎 → 门禁卡：ask、ifRejected、binds、hash 前 12 位都�
   assert.deepEqual(card.binds, ['S0.md'])
   assert.equal(card.hashPreview, sha256('S0').slice(0, 12))
   assert.deepEqual(card.bound.map(item => item.path), ['S0.md'])
+  // M2 §4：签名前工件有没有变过，卡片自己要说得出来。
+  assert.equal(card.changed, false, '刚打开的卡片 changed 为 false')
+  assert.deepEqual(card.bound.map(item => item.changed), [false], 'bound 每项也要带 changed')
   adapter.dispose()
 })
 
@@ -76,6 +81,9 @@ test('[I3] 签字后工件被改：gate 回 open、下游 stale、只通知签�
   assert.equal(nodeStatus(w.snapshot(), 'S1'), 'stale', '下游必须 stale')
   assert.equal(host.notifications.length, 1, '只通知一次，不重复打扰')
   assert.match(JSON.stringify(host.notifications[0]), /G1|签字|变更|hash/i)
+  // M2 §4：再 pump 一次也不能补发第二条（合批状态已经记下）。
+  await adapter.pump()
+  assert.equal(host.notifications.length, 1, '同一变更只通知一次')
   adapter.dispose()
 })
 
@@ -84,7 +92,7 @@ test('[I4] task.completed → onTaskEvent → task.reported，引擎判过并开
   const w = await world(t, def)
   w.start()
   const host = createFakeHost({ dir: w.dir })
-  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir })
+  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, gateTimeoutMs: 0 })
 
   writeNodeMeta(w.dir, 'S0', [{ path: 'S0.md', content: 'v1', sha256: sha256('S0') }])
   host.emitTask({ type: 'task.completed', botId: 'pm', taskId: w.snapshot().nodes.S0.taskId, sessionId: 's-0', status: 'done' })
@@ -106,7 +114,7 @@ test('[I5] 重启恢复：dispose 后同一目录重建 adapter，状态与视�
   adapter.dispose()
 
   const host = createFakeHost({ dir: w.dir })
-  const again = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir })
+  const again = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, gateTimeoutMs: 0 })
   assert.deepEqual(again.view(), before, '重启后视图必须与重启前一致')
   await again.pump()
   assert.deepEqual(again.view(), before, '重启再 pump 不得重复派单或改动状态')
@@ -118,7 +126,7 @@ test('[I5] 重启恢复：dispose 后同一目录重建 adapter，状态与视�
 // the shape that hides nothing: a Bot whose id is not its name, a groupSessionFor that
 // answers {id, brief}, and a group that was just created (no sessions, no seen).
 async function startRun(w, def, host) {
-  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir })
+  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, gateTimeoutMs: 0 })
   await adapter.start(def)
   return adapter
 }
@@ -359,7 +367,7 @@ test('[I4] 不注入 runCheck：真实 check-brief.mjs 判 S0，合规过、缺�
     const w = await world(t, def)
     w.start()
     const host = createFakeHost({ dir: w.dir, runCheck: false })
-    const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, root: REPO_ROOT })
+    const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, root: REPO_ROOT, gateTimeoutMs: 0 })
     writeNodeMeta(w.dir, 'S0-intake', [{ path: 'brief.md', content, sha256: sha256(content) }])
     await host.emitTask({
       type: 'task.completed', botId: 'pm', sessionId: 's0', status: 'done',
