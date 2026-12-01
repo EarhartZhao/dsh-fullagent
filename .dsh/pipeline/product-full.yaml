@@ -18,6 +18,7 @@ dodRegistry:
     onFail: "brief 缺目标一句话/成功指标/非目标之一"
   check-acceptance:
     cmd: "node tools/check-acceptance.mjs {artifact}"
+    artifact: acceptance.yaml
     expectExit: 0
     timeoutMs: 60000
     onFail: "验收条目缺失、id 重复或 给定/当/则 三段不全"
@@ -28,6 +29,7 @@ dodRegistry:
     onFail: "存在没有任何测试节点引用的验收条目"
   check-scope:
     cmd: "node tools/check-scope.mjs {artifact}"
+    artifact: scope.md
     expectExit: 0
     timeoutMs: 30000
     onFail: "scope 缺非目标段"
@@ -38,11 +40,13 @@ dodRegistry:
     onFail: "存在没有界面映射的验收条目，或关键路径不可达"
   check-a11y:
     cmd: "node tools/check-a11y.mjs {artifact}"
+    artifact: a11y-checklist.md
     expectExit: 0
     timeoutMs: 30000
     onFail: "a11y 清单有未填项或对比度不达标"
   check-openapi:
     cmd: "node tools/check-openapi.mjs {artifact}"
+    artifact: openapi.yaml
     expectExit: 0
     timeoutMs: 120000
     onFail: "OpenAPI 校验失败、错误码不全或未标 BREAKING"

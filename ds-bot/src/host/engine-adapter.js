@@ -45,6 +45,14 @@ export function validatePipelineDefinition(def, { maxNodes = 200 } = {}) {
       if (!SAFE_DOD_CMD.test(cmd)) {
         return `${field}.${id} must run a script under tools/ with only {artifact}, {dir} or {needs} placeholders`
       }
+      // `artifact:` picks the one output a `{artifact}` check reads. It stays inside the
+      // node directory: the check may not be pointed at an upstream signed artifact.
+      if (entry?.artifact !== undefined) {
+        const target = String(entry.artifact)
+        if (target === '' || target.startsWith('/') || target.split(/[\\/]/).includes('..')) {
+          return `${field}.${id}.artifact must be a relative path inside the node directory`
+        }
+      }
     }
   }
   return undefined
@@ -858,7 +866,14 @@ export function createEngineAdapter({
       if (id.startsWith('file:')) continue
       const entry = registry[id]
       if (entry === undefined) continue
-      const targets = String(entry.cmd).includes('{artifact}') ? (paths.length > 0 ? paths : ['']) : [undefined]
+      // A registry entry may name the one output its check reads (`artifact:`). Without
+      // it a `{artifact}` check runs against every output, so a node that writes a PRD,
+      // an acceptance list and a scope in one go fails its DoD on files the check was
+      // never written for. With it the check judges its own artifact only.
+      const pinned = typeof entry.artifact === 'string' && entry.artifact !== '' ? entry.artifact : undefined
+      const targets = String(entry.cmd).includes('{artifact}')
+        ? (pinned !== undefined ? [pinned] : (paths.length > 0 ? paths : ['']))
+        : [undefined]
       let verdict = { exitCode: entry.expectExit, output: '' }
       for (const path of targets) {
         verdict = checkRunner({

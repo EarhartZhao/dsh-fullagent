@@ -116,7 +116,13 @@ function validateRegistry(registry, field) {
     if (!Number.isInteger(expectExit)) fail('IllegalGraph', `${field} "${id}" expectExit must be an integer.`, { id })
     const timeoutMs = entry.timeoutMs === undefined ? 60000 : Number(entry.timeoutMs)
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) fail('IllegalGraph', `${field} "${id}" timeoutMs must be positive.`, { id })
-    out[id] = { cmd, expectExit, timeoutMs, ...(text(entry.onFail) !== '' ? { onFail: text(entry.onFail) } : {}) }
+    out[id] = {
+      cmd, expectExit, timeoutMs,
+      // `artifact:` names the one output a `{artifact}` check reads; a node that writes
+      // several files would otherwise be judged by running the check on each of them.
+      ...(text(entry.artifact) !== '' ? { artifact: text(entry.artifact) } : {}),
+      ...(text(entry.onFail) !== '' ? { onFail: text(entry.onFail) } : {}),
+    }
   }
   return out
 }

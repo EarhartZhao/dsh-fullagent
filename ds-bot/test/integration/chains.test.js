@@ -393,3 +393,61 @@ test('[I4] 不注入 runCheck：真实 check-brief.mjs 判 S0，合规过、缺�
   assert.match(JSON.stringify(bad.host.notifications), /S0-intake|DoDNotMet|brief/, '人要看到为什么没过')
   bad.adapter.dispose()
 })
+
+// [I6] 一个节点一次交 PRD、验收、scope 三件套时，{artifact} 检查只该判它自己那份工件。
+// 引擎原先把每条 {artifact} 检查对每个输出各跑一遍：prd.md 被 check-acceptance 判成
+// 「无法判定」、acceptance.yaml 被 check-scope 判成缺「非目标」段，S1 的 DoD 恒失败、
+// G1 永远开不出来。注册表条目的 artifact: 字段把它钉到唯一那份工件。
+const S1_PRD = '# PRD\n\n| 项 | 内容 |\n| --- | --- |\n| 版本 | v0.1 |\n\n## 目标\n让多人协作编辑文档。\n'
+const S1_ACCEPTANCE = '# 验收\n\nacceptance:\n  - id: AC-01\n    given: 一个匿名浏览器\n    when: 打开链接\n    then: 2 秒内可编辑\n'
+const S1_SCOPE = '# 范围\n\n## 非目标\n- 不做白板画布。\n- 不做账号体系。\n'
+
+const multiOutputDef = (pinned) => ({
+  pipeline: 'multi-output', version: 1, policyVersion: 1,
+  quota: { tasksPerAgent: 20, workersPerTask: 4, depth: 3, globalRunning: 8 },
+  dodRegistry: {
+    'check-acceptance': {
+      cmd: 'node tools/check-acceptance.mjs {artifact}', expectExit: 0, timeoutMs: 60000, onFail: '验收不合格',
+      ...(pinned ? { artifact: 'acceptance.yaml' } : {}),
+    },
+    'check-scope': {
+      cmd: 'node tools/check-scope.mjs {artifact}', expectExit: 0, timeoutMs: 60000, onFail: 'scope 不合格',
+      ...(pinned ? { artifact: 'scope.md' } : {}),
+    },
+  },
+  nodes: [{
+    id: 'S1-product', owner: 'pm', kind: 'work', needs: [],
+    outputs: ['prd.md', 'acceptance.yaml', 'scope.md'],
+    dod: { machine: ['check-acceptance', 'check-scope'], forbidden: [] },
+  }],
+})
+
+test('[I6] 多输出节点：artifact 把 {artifact} 检查钉到自己的工件，S1 才判得过', async (t) => {
+  const runCase = async (pinned) => {
+    const def = multiOutputDef(pinned)
+    const w = await world(t, def)
+    w.start()
+    const host = createFakeHost({ dir: w.dir, runCheck: false })
+    const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, root: REPO_ROOT, gateTimeoutMs: 0 })
+    writeNodeMeta(w.dir, 'S1-product', [
+      { path: 'prd.md', content: S1_PRD, sha256: sha256(S1_PRD) },
+      { path: 'acceptance.yaml', content: S1_ACCEPTANCE, sha256: sha256(S1_ACCEPTANCE) },
+      { path: 'scope.md', content: S1_SCOPE, sha256: sha256(S1_SCOPE) },
+    ])
+    await host.emitTask({
+      type: 'task.completed', botId: 'pm', sessionId: 's1', status: 'done',
+      taskId: w.snapshot().nodes['S1-product'].taskId,
+    })
+    await adapter.pump()
+    return { w, host, adapter }
+  }
+
+  const pinned = await runCase(true)
+  assert.equal(nodeStatus(pinned.w.snapshot(), 'S1-product'), 'passed', '钉住工件后三件套必须判过')
+  pinned.adapter.dispose()
+
+  const loose = await runCase(false)
+  assert.equal(nodeStatus(loose.w.snapshot(), 'S1-product'), 'blocked', '不钉工件时 prd.md 会被验收检查误判，节点必须停在 blocked')
+  assert.match(JSON.stringify(loose.host.notifications), /DoDNotMet|check-acceptance/, '人要看到是哪条检查没过')
+  loose.adapter.dispose()
+})
