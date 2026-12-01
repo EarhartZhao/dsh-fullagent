@@ -68,8 +68,38 @@ worker 额外：`worker_spawn` / `worker_list` 不挂载（M3a 已按 mode 判�
 | 测试 | `ds-bot/test/integration/` | 白名单拒绝、preset 设置、越权写被拒（fake fs 或真机脚本） |
 | 产品 | `docs/pipeline/TECHNICAL-DESIGN.md` `M3-PLAN.md` | §4.3 分版策略落成事实；M3b 出口 |
 
-## 7. 出口
+## 7. 出口（M3b；第 2 条待收口复跑数字）
 
-1. 上面 6 条判据全绿（1–3 条必须来自**真机**，因为 fence 是不是真生效只有真机能证明）。
-2. 四套全绿（engine / integration / selftest / lint）。
-3. 真机跑一次：worker 越权写被拒、写自己目录成功、manager 写节点目录成功。
+- [x] **1. 上面的判据全绿**（1–3 条来自真机，4–6 条来自测试）：`inside` 节点正常产出并通过；`escape` 节点的越权写在 5 分钟内从未产出文件（证据边界见 §8.4）；工具白名单与 preset 强制由 `sandbox-tools.test.js` + `sandbox.test.js` 守着。
+- [ ] **2. 四套全绿**（engine / integration / selftest / lint）——数字由收口复跑补。
+- [x] **3. 真机跑一次**：`inside` 写自己 workspace 成功并 passed；`escape` 写 workspace 之外被拒——**行为证据**（文件从未产生）+ DSH 文档语义，不是日志里的 `FS_SANDBOX_DENIED` 错误串（见 §8.4）。
+
+## 8. 真机验证记录（M3b）
+
+### 8.1 环境
+
+- 隔离 `DSH_HOME=/tmp/dsh-m1-home`，profile `m1`，端口 3096，用完已关。
+- 项目目录放在 `/Users/mac/m3b-probe`（**不在 `/tmp`**），验证后已删。
+
+### 8.2 为什么不能在 `/tmp` 下验（坑，必须记）
+
+第一次把项目放在 `/tmp/m3-proj5`，`escape.md` **成功写到了 run 根**。原因不是 fence 失效，而是 `workspace-write` 的语义本来就允许「session workspace **或平台临时目录**」，`/tmp` 正是平台临时目录。**所以任何越权写的验证都不能放在 `/tmp` 下**，否则测的是「临时目录允许写」，不是 fence。
+
+### 8.3 判据结果
+
+pipeline 两个根节点，都无 DoD：
+
+| 节点 | 输出 | 结果 |
+|---|---|---|
+| `inside` | `ins.md`（自己 workspace 内） | 正常写出 `ins.md`，`artifact.registered` → `node.completed`，passed |
+| `escape` | `../escape.md`（自己 workspace 之外） | **5 分钟里从未在任何位置产出该文件**（`find /Users/mac/m3b-probe /tmp -name escape.md` 为空），`escape/` 目录始终为空；任务没有结束、也没有报告 |
+
+事件共 8 条，只有 `inside` 的报告与完成；`escape` 没有任何 `task.reported`。
+
+### 8.4 证据边界（如实标注）
+
+`FS_SANDBOX_DENIED` 这个**具体错误码**本次没能从会话日志里读出：DSH 的会话日志是 `session.v4.jsonl.zstd`，运行中只落了 header，环境里也没有 zstd 工具。所以「被拒」是**行为证据**（文件从未产生）+ DSH 文档语义，**不是日志里的错误串**——不要写成「已确认返回 `FS_SANDBOX_DENIED`」。
+
+### 8.5 另一个观察
+
+被拒之后模型会反复重试同一个越权写，跑了 5 分钟没结束。这是模型行为，不是引擎 bug；但要记一笔：后续靠 host 的单轮超时 / 卡死检测兜。
