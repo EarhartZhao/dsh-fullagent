@@ -44,6 +44,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
   const room = { id: 'room-1', name: 'SDLC', workDir: dir, members: team.map(bot => bot.id) }
   const tasks = []
   const delivered = []
+  const attached = []
   const notifications = []
   const logs = []
   const listeners = new Set()
@@ -68,6 +69,8 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     async deliver(payload) { delivered.push(payload) },
     // What recover() asks when a restart decides whether a dispatch is still alive.
     taskById: id => tasks.find(task => task.id === id),
+    // The engine attaches worker_spawn/worker_list to the sessions that may spawn.
+    async attachWorkerTools(sessionId) { attached.push(sessionId) },
     logRoom(_room, line) { logs.push(line) },
     save: async () => {},
     roomOf: id => (id === room.id ? room : undefined),
@@ -95,7 +98,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     warn() {},
   }
   return {
-    rt, room, tasks, delivered, notifications, logs,
+    rt, room, tasks, attached, delivered, notifications, logs,
     emitTask: event => Promise.all([...listeners].map(listener => listener({ roomId: room.id, ...event }))),
   }
 }
