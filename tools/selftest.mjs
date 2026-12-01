@@ -222,6 +222,33 @@ console.log('\n— 定义与脚本的一致性 —')
     const gateBad = (doc.nodes || []).filter((n) => n.kind === 'gate' && (n.owner || !(n.ask || []).every((a) => a.ifRejected)))
     rows.push([gateBad.length === 0, `每个 gate 无 owner 且每条 ask 都写了 ifRejected${gateBad.length ? ': ' + gateBad.map((n) => n.id).join('、') : ''}`])
 
+    // 第 5 条：gate 的每条 ifRejected 里「回 X」提到的节点，必须能在它自己的 rejectTargets 里选到。
+    // 只看「回 …」片段，避免把「S2 不得启动」这类下游提及误判成回退目标。
+    const nodeIds = (doc.nodes || []).map((n) => n.id)
+    // 回退只能回到产出工件的 work 节点；review 是意见、gate 是人签，都不是"返工对象"。
+    const workIds = (doc.nodes || []).filter((n) => (n.kind || 'work') === 'work').map((n) => n.id)
+    const reworkOf = (text) => {
+      const out = new Set()
+      for (const m of String(text).matchAll(/回\s*([^，；。]+)/g)) {
+        for (const r of m[1].matchAll(/S\d+(?:-[a-z][a-z-]*)?/g)) {
+          const id = r[0]
+          if (nodeIds.includes(id)) out.add(id)
+          else if (/^S\d+$/.test(id)) workIds.filter((n) => n.startsWith(id + '-')).forEach((n) => out.add(n))
+        }
+      }
+      return out
+    }
+    const unreachable = []
+    for (const n of (doc.nodes || []).filter((x) => x.kind === 'gate')) {
+      const targets = new Set(n.rejectTargets || [])
+      for (const a of n.ask || []) {
+        for (const t of reworkOf(a.ifRejected)) {
+          if (!targets.has(t)) unreachable.push(`${n.id} -> ${t}`)
+        }
+      }
+    }
+    rows.push([unreachable.length === 0, `每条 ifRejected 的「回 X」都能在 rejectTargets 里选到${unreachable.length ? ': ' + [...new Set(unreachable)].join('、') : ''}`])
+
     const listed = new Set(doc.gates || [])
     const gateNodes = new Set((doc.nodes || []).filter((n) => n.kind === 'gate').map((n) => n.id))
     const mismatch = [...listed].filter((g) => !gateNodes.has(g)).concat([...gateNodes].filter((g) => !listed.has(g)))
@@ -234,5 +261,5 @@ console.log('\n— 定义与脚本的一致性 —')
   }
 }
 
-console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条不符合预期`}：19 个脚本 × (1 合法 run + 10 坏数据 + 5 边界用例) + 4 条定义一致性`)
+console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条不符合预期`}：19 个脚本 × (1 合法 run + 10 坏数据 + 5 边界用例) + 5 条定义一致性`)
 process.exitCode = bad === 0 ? 0 : 1
