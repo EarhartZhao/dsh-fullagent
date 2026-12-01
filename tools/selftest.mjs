@@ -1,11 +1,13 @@
 // 19 个 DoD 脚本的自检：先在临时目录造一份「合法 run」，全部期望通过；
 // 再逐条制造坏数据，确认对应脚本真的会红——防的是「永远 exit 0」的假绿。
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, unlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
+import { parse as parseYaml } from './lib/yaml.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const sha = (s) => createHash('sha256').update(s).digest('hex')
@@ -186,5 +188,51 @@ for (const c of EXTRAS) {
   rmSync(root, { recursive: true, force: true })
 }
 
-console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条不符合预期`}：19 个脚本 × (1 合法 run + 10 坏数据 + 5 边界用例)`)
+console.log('\n— 定义与脚本的一致性 —')
+{
+  const ROOT = join(HERE, '..')
+  const pipeFile = join(ROOT, '.dsh', 'pipeline', 'product-full.yaml')
+  if (!existsSync(pipeFile)) {
+    bad++
+    console.log('FAIL  找不到 product-full.yaml')
+  } else {
+    const doc = parseYaml(readFileSync(pipeFile, 'utf8'))
+    const machine = doc.dodRegistry || {}
+    const forbid = doc.forbiddenRegistry || {}
+    const rows = []
+
+    const missingScript = []
+    for (const [id, e] of Object.entries({ ...machine, ...forbid })) {
+      const rel = String(e.cmd || '').split(/\s+/)[1]
+      if (!rel || !existsSync(join(ROOT, rel))) missingScript.push(`${id} -> ${rel}`)
+    }
+    rows.push([missingScript.length === 0, `19 个注册项都指向存在的脚本${missingScript.length ? ': ' + missingScript.join('、') : ''}`])
+
+    const unreg = []
+    for (const n of doc.nodes || []) {
+      for (const m of (n.dod && n.dod.machine) || []) {
+        if (!String(m).startsWith('file:') && !machine[m]) unreg.push(`${n.id}:${m}`)
+      }
+      for (const f of (n.dod && n.dod.forbidden) || []) {
+        if (!forbid[f.rule]) unreg.push(`${n.id}:forbid:${f.rule}`)
+      }
+    }
+    rows.push([unreg.length === 0, `所有节点引用的 DoD/禁用项均已注册${unreg.length ? ': ' + unreg.slice(0, 3).join('、') : ''}`])
+
+    const gateBad = (doc.nodes || []).filter((n) => n.kind === 'gate' && (n.owner || !(n.ask || []).every((a) => a.ifRejected)))
+    rows.push([gateBad.length === 0, `每个 gate 无 owner 且每条 ask 都写了 ifRejected${gateBad.length ? ': ' + gateBad.map((n) => n.id).join('、') : ''}`])
+
+    const listed = new Set(doc.gates || [])
+    const gateNodes = new Set((doc.nodes || []).filter((n) => n.kind === 'gate').map((n) => n.id))
+    const mismatch = [...listed].filter((g) => !gateNodes.has(g)).concat([...gateNodes].filter((g) => !listed.has(g)))
+    rows.push([mismatch.length === 0, `gates 列表与 gate 节点一致${mismatch.length ? ': ' + mismatch.join('、') : ''}`])
+
+    for (const [ok, msg] of rows) {
+      if (!ok) bad++
+      console.log(`${ok ? 'PASS' : 'FAIL'}  ${msg}`)
+    }
+  }
+}
+
+console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条不符合预期`}：19 个脚本 × (1 合法 run + 10 坏数据 + 5 边界用例) + 4 条定义一致性`)
 process.exitCode = bad === 0 ? 0 : 1

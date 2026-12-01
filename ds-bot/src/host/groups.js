@@ -844,6 +844,8 @@ export function install(rt) {
     }
     room.sessions[member.id] = id
     rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
+    // A room that never recorded a seen-entry has no map yet; a fresh group is normal.
+    room.seen ??= {}
     delete room.seen[member.id]
     const ref = await rt.desiredModel(member)
     if (ref !== undefined) {

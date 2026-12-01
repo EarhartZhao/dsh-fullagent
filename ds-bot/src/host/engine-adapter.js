@@ -342,11 +342,17 @@ export function createEngineAdapter({
       log(`no task dispatcher for ${effect.taskId}; node ${effect.node} stays active`)
       return undefined
     }
-    const bot = rt?.botOf?.(effect.agentId)
-    if (bot === undefined && rt?.botOf !== undefined) throw new Error(`unknown agent "${effect.agentId}"`)
+    // The pipeline names a role (产品/前端/…); findBot resolves an id or a name, the way
+    // every other host lookup does. botOf alone would refuse the role name.
+    const find = rt?.findBot ?? rt?.botOf
+    const bot = find === undefined ? undefined : find(effect.agentId)
+    if (bot === undefined && rt?.botOf !== undefined) throw new Error(`unknown agent "${effect.agentId}": no Bot on the team is named or plays that role`)
     let sessionId
-    if (groupSessionFor !== undefined) sessionId = await groupSessionFor(effect.agentId, room)
-    else if (typeof rt?.groupSessionFor === 'function') sessionId = await rt.groupSessionFor(room, bot)
+    if (typeof rt?.groupSessionFor === 'function') {
+      // groupSessionFor answers { id, brief }; a task needs the id alone.
+      const got = await rt.groupSessionFor(room, bot)
+      sessionId = got?.id ?? got
+    } else if (groupSessionFor !== undefined) sessionId = await groupSessionFor(effect.agentId, room)
     else if (room?.sessions?.[effect.agentId] !== undefined) sessionId = room.sessions[effect.agentId]
     else if (typeof rt?.sessionOfRoom === 'function') sessionId = rt.sessionOfRoom(room)
     else sessionId = room?.id
