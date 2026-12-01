@@ -111,7 +111,9 @@ M3b 的判据是**能被拦下来**，不是「提示词让 agent 别这么做�
 - [x] **4. 真机跑一次三层**：隔离 `DSH_HOME`，不烧 token。**两条路径都验过**——座位还活着（`deliver`）与座位已结束（续期），见 §9。
 - [x] **5. 四套全绿**（engine / integration / selftest / lint）。
 
-> 收口复跑：engine / integration / selftest / lint 全绿（具体条数由收口复跑补）。
+> **收口复跑**（`feat/m3-nested`）：`test:engine` 43/43、`test:integration` 39/39、`tools/selftest` 34 场景 + 5 条定义一致性、`smoke-pipeline` 25 节点 21 波 141 事件、`lint` 0 error、`coverage --check` 26/26。
+
+这些数字只会增不会减，少了就是回归——和 M2 一样，它是有用的锚，不是装饰。
 
 ## 9. 真机验证记录（M3a）
 
