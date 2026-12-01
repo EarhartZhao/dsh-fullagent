@@ -96,11 +96,15 @@ export function parseReviewYaml(text) {
   for (const raw of String(text).split('\n')) {
     const line = raw.replace(/\s+$/, '')
     if (/^\s*(#.*)?$/.test(line)) continue
-    if (/^checklist\s*:\s*$/.test(line)) {
-      inChecklist = true
+    if (!inChecklist) {
+      // The section may sit anywhere in the file: agents write findings first and the
+      // checklist last, or the other way round.
+      if (/^checklist\s*:\s*$/.test(line)) inChecklist = true
       continue
     }
-    if (!inChecklist) continue
+    // A new top-level key (`findings:`, `strengths:`, …) ends the checklist. Without
+    // this, their `- id:` items were read as extra checklist entries.
+    if (/^[A-Za-z_][A-Za-z0-9_]*\s*:/.test(line)) break
     const start = line.match(/^\s*-\s+id\s*:\s*(.+)$/)
     if (start !== null) {
       current = { id: unquote(start[1]) }
@@ -150,7 +154,9 @@ function renderBrief({ pipeline, state, node, workDir, artifacts }) {
     `Engine run "${state.runId}" of pipeline "${pipeline?.pipeline ?? ''}", node "${node.id}" (${node.kind}).`,
     `You are the ${node.owner} agent responsible for this node. Work inside ${workDir}.`,
     node.kind === 'review'
-      ? `Review the upstream work of "${node.reviewOf}". Write reviews/${node.id}.yaml with checklist: ${node.checklist.join(', ')}. Every item needs status pass|fail and evidence (path:line or command + exit code).`
+      ? `Review the upstream work of "${node.reviewOf}". Write reviews/${node.id}.yaml with exactly these checklist ids, verbatim: ${node.checklist.join(', ')}.
+Each item is three lines: "- id: <id>", "status: pass|fail", "evidence: <path:line or command + exit code>". No item may be missing or added.
+The checklist block may appear anywhere in the file; any other top-level key (for example "findings:" or "strengths:") ends it, so put other sections before or after — putting the checklist last is simplest.`
       : manager
         ? [
             'You are the manager of this node: do not do the detailed work yourself.',
