@@ -75,6 +75,7 @@ export function apply(state, entry) {
       state.runId = entry.runId
       state.pipeline = pipeline
       state.policyVersion = entry.policyVersion ?? pipeline?.policyVersion ?? null
+      if (entry.brief !== undefined) state.brief = entry.brief
       state.status = 'running'
       state.startedAt = at
       state.nodeOrder = pipeline?.nodes?.map(node => node.id) ?? []
@@ -460,6 +461,7 @@ export function start(def, options = {}) {
     runId,
     pipeline,
     policyVersion: options.policyVersion ?? pipeline.policyVersion,
+    ...(pipeline.brief === undefined ? {} : { brief: pipeline.brief }),
     ...(at === undefined ? {} : { at }),
   })
   return result([entry], { runId, pipeline })

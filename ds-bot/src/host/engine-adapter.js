@@ -131,7 +131,14 @@ function fillCommand(cmd, { artifact, dir, needs = [] }) {
 
 function renderBrief({ pipeline, state, node, workDir, artifacts }) {
   const manager = node.mode === 'manager'
-  const lines = [
+  const lines = []
+  // The request comes first so an agent that reads only the top of the brief still
+  // knows what the run is for. A gate never gets a dispatch; a worker's brief is
+  // derived from the manager's request, so neither carries the block.
+  if (node.kind !== 'gate' && typeof state.brief === 'string' && state.brief.trim() !== '') {
+    lines.push("The user's request, verbatim:", '', state.brief, '', 'Everything below serves that request.')
+  }
+  lines.push(
     `Engine run "${state.runId}" of pipeline "${pipeline?.pipeline ?? ''}", node "${node.id}" (${node.kind}).`,
     `You are the ${node.owner} agent responsible for this node. Work inside ${workDir}.`,
     node.kind === 'review'
@@ -146,7 +153,7 @@ function renderBrief({ pipeline, state, node, workDir, artifacts }) {
           ].join('\n')
         : `Write exactly these outputs, no more and no less: ${node.outputs.join(', ')}.`,
     node.needs.length > 0 ? `This node needs: ${node.needs.join(', ')}. Read their outputs before you start.` : 'This is a root node; no upstream work.',
-  ]
+  )
   if (artifacts.length > 0) {
     lines.push('Upstream artifacts already accepted:')
     for (const item of artifacts) {

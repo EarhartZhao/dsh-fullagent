@@ -127,6 +127,8 @@ export function parse(def) {
   }
   const pipeline = text(def.pipeline ?? def.name)
   if (pipeline === '') fail('IllegalGraph', 'The pipeline needs a name.', { field: 'pipeline' })
+  // The user's request verbatim. A long one is cut, not refused: it is context, not a rule.
+  const brief = text(def.brief).slice(0, 8000)
   if (!Array.isArray(def.nodes) || def.nodes.length === 0) fail('IllegalGraph', 'The pipeline needs nodes.', { field: 'nodes' })
   if (def.nodes.length > TASKS_MAX) fail('IllegalGraph', `At most ${TASKS_MAX} nodes.`, { field: 'nodes' })
 
@@ -288,6 +290,7 @@ export function parse(def) {
 
   return {
     pipeline,
+    ...(brief === '' ? {} : { brief }),
     version: Number.isInteger(def.version) ? def.version : 1,
     policyVersion: def.policyVersion === undefined ? Number.isInteger(def.version) ? def.version : 1 : Number(def.policyVersion),
     quota,
