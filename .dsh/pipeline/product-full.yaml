@@ -150,11 +150,11 @@ nodes:
     rejectTargets: [S0-intake, S1-product]
     ask:
       - q: 范围对不对
-        ifRejected: "不签 = 需求范围重写，S2 之后全部作废；已花的评审时间沉没"
+        ifRejected: "不签 = 回 S0-intake 重写目标，S1 的 PRD 与两条预审意见作废，从受理重来"
       - q: 验收覆盖够不够
-        ifRejected: "不签 = 验收标准补完再签，S2 设计不得启动，整体延误约一个节点时长"
+        ifRejected: "不签 = 回 S1-product 补验收标准，两条预审重跑，S2 设计不得启动"
       - q: 明确不做什么
-        ifRejected: "不签 = 边界不清，后续每条需求变更都要重新开会，成本按次累积"
+        ifRejected: "不签 = 回 S1-product 补 scope 非目标，S2 不得启动；否则后续每条变更都要重开会，按次累积延误"
 
   # ---------- S2 设计 ----------
   - id: S2-ux
@@ -216,13 +216,13 @@ nodes:
     rejectTargets: [S1-product, S2-ux, S3-arch]
     ask:
       - q: 数据模型对不对
-        ifRejected: "不签 = 契约重写，S4 前端后端两个 worktree 全部作废"
+        ifRejected: "不签 = 回 S3-arch 改数据模型，openapi/schema/migrations 作废，S4 两路都不得启动"
       - q: 破坏性变更接不接受
-        ifRejected: "不签 = 修改 Breaking 设计后重签，S4 不得启动"
+        ifRejected: "不签 = 回 S3-arch 重做 Breaking 设计，前端与运维两份契约预审重跑"
       - q: 依赖与成本
-        ifRejected: "不签 = 换方案重做架构，已写迁移脚本废弃，延误约两个节点时长"
+        ifRejected: "不签 = 回 S3-arch 换方案，已写迁移脚本废弃，延误约两个节点时长"
       - q: 上线风险
-        ifRejected: "不签 = 补 NFR 与回滚设计，发布窗口顺延"
+        ifRejected: "不签 = 回 S3-arch 补 NFR 与回滚设计，S4 不得启动，发布窗口顺延"
 
   # ---------- S4 实现（前后端并行）----------
   - id: S4-build-frontend
@@ -290,14 +290,14 @@ nodes:
     needs: [S6-verify, S6-review-pm]
     approver: human
     binds: [quality-report.md, defects.yaml, acceptance.yaml]
-    rejectTargets: [S2-ux, S4-build-frontend, S4-build-backend, S6-verify]
+    rejectTargets: [S1-product, S2-ux, S4-build-frontend, S4-build-backend, S6-verify]
     ask:
       - q: 剩余缺陷能不能接受
-        ifRejected: "不签 = 缺陷修完重测，发布顺延；已过的 S7 方案作废"
+        ifRejected: "不签 = 回 S6-verify 修缺陷重测，G6 重签前 S7 不得启动，发布窗口顺延"
       - q: 覆盖可不可信（抽 2 条自己点）
-        ifRejected: "不签 = 补测试用例再验，质量结论不成立"
+        ifRejected: "不签 = 回 S6-verify 补用例重验，本轮质量报告作废"
       - q: 验收是否逐条兑现
-        ifRejected: "不签 = 退回需求或实现，视缺陷归属决定回 S1 还是 S4"
+        ifRejected: "不签 = 按归属回 S1/S2/S4 返工，S6 重测；本轮质量报告作废"
 
   # ---------- S7 发布 ----------
   - id: S7-release
@@ -330,14 +330,14 @@ nodes:
     needs: [S7-release, S7-review-test, S7-review-backend]
     approver: human
     binds: [release-plan.md, rollback.sh, monitoring.md]
-    rejectTargets: [S4-build-backend, S6-verify, S7-release]
+    rejectTargets: [S4-build-frontend, S4-build-backend, S6-verify, S7-release]
     ask:
       - q: 发布窗口
-        ifRejected: "不签 = 顺延到下一窗口，影响已承诺的交付时间"
+        ifRejected: "不签 = 回 S7-release 重排窗口，交付承诺顺延一个窗口"
       - q: 灰度比例
-        ifRejected: "不签 = 改小灰度重签，观察期拉长"
+        ifRejected: "不签 = 回 S7-release 改灰度与观察方案，重签后观察期拉长"
       - q: 能不能 5 分钟回滚
-        ifRejected: "不签 = 回滚方案重做并演练，上线阻塞"
+        ifRejected: "不签 = 回 S7-release 重做回滚并演练，上线阻塞"
 
   # ---------- S8 观察 / S9 复盘 ----------
   - id: S8-operate
