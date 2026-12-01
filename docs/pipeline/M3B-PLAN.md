@@ -68,10 +68,16 @@ worker 额外：`worker_spawn` / `worker_list` 不挂载（M3a 已按 mode 判�
 | 测试 | `ds-bot/test/integration/` | 白名单拒绝、preset 设置、越权写被拒（fake fs 或真机脚本） |
 | 产品 | `docs/pipeline/TECHNICAL-DESIGN.md` `M3-PLAN.md` | §4.3 分版策略落成事实；M3b 出口 |
 
-## 7. 出口（M3b；第 2 条待收口复跑数字）
+## 7. 出口（M3b，已满足）
 
 - [x] **1. 上面的判据全绿**（1–3 条来自真机，4–6 条来自测试）：`inside` 节点正常产出并通过；`escape` 节点的越权写在 5 分钟内从未产出文件（证据边界见 §8.4）；工具白名单与 preset 强制由 `sandbox-tools.test.js` + `sandbox.test.js` 守着。
-- [ ] **2. 四套全绿**（engine / integration / selftest / lint）——数字由收口复跑补。
+- [x] **2. 四套全绿**（engine / integration / selftest / lint），另加 guard 套件与 coverage：
+
+  > **收口复跑**（`feat/m3b-sandbox`）：`test:engine` 43/43、`test:integration` 43/43、guard 套件 3/3、`tools/selftest` 34 场景 + 5 条定义一致性、`smoke-pipeline` 25 节点 21 波 141 事件、`lint` 0 error、`coverage --check` 26/26。
+
+  **guard 那 3 条不在 CI 里**：`test/sandbox-tools.test.js` 要 import DSH 包，CI runner 上没有 DSH checkout，放进去只会因环境失败而失败；它只能在本地用 `DSH_HARNESS=… npm test` 跑（workflow 里写清了它跑在哪）。所以它**不算「CI 全绿」的一部分**，是单独一项证据——没有 DSH 环境时静默跳过的「绿」不能算通过。
+
+  这些数字只会增不会减，少了就是回归。
 - [x] **3. 真机跑一次**：`inside` 写自己 workspace 成功并 passed；`escape` 写 workspace 之外被拒——**行为证据**（文件从未产生）+ DSH 文档语义，不是日志里的 `FS_SANDBOX_DENIED` 错误串（见 §8.4）。
 
 ## 8. 真机验证记录（M3b）
