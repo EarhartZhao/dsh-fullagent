@@ -394,9 +394,13 @@ export function createEngineAdapter({
     const questions = (gate?.ask ?? effect.ask ?? []).map(item => `- ${item.q}（不签：${item.ifRejected}）`).join('\n')
     const changed = card.changed === true ? '\n工件已变更，请重新确认。' : ''
     notifyUser(`门禁 ${effect.gateId} 待你决定。\n${questions}\n绑定工件：${(gate?.binds ?? effect.binds ?? []).join(', ')}${changed}`, card)
-    if (gateTimeoutMs > 0 && !gateDeadlines.has(effect.gateId)) {
+    if (gateTimeoutMs > 0) {
+      // Every open is a new waiting epoch: a gate that was staled and came back must
+      // get the full timeout again, not the deadline it had before it closed.
       const deadline = now() + gateTimeoutMs
       gateDeadlines.set(effect.gateId, deadline)
+      gateReminders.delete(effect.gateId)
+      gateChangeNotified.delete(effect.gateId)
       pump.arm(deadline)
     }
   }
@@ -412,7 +416,11 @@ export function createEngineAdapter({
     const state = journal.state()
     let notified = false
     for (const gate of Object.values(state.gates)) {
-      if (gate.state !== 'open') continue
+      if (gate.state !== 'open') {
+        gateDeadlines.delete(gate.id)
+        gateReminders.delete(gate.id)
+        continue
+      }
       if (gateReminders.has(gate.id)) continue
       const due = gateDeadlines.get(gate.id)
         ?? (Number.isFinite(gate.openedAt) ? gate.openedAt + gateTimeoutMs : null)
