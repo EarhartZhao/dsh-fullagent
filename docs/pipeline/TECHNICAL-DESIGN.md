@@ -144,22 +144,35 @@ depth 3: N = R × (1 + T + T·W)
 
 表中「嵌套 task 硬拒」仍是事实；**M3 起由引擎绕开**——worker 由房间会话派发，不需要 DSH 的嵌套能力（见 §12.6）。
 
-**结论：所谓"只能缩小不能提权"是提示词自律，不是硬隔离。**
+**DSH 这一层实际提供了什么（已查证，不是假设）**：base 已装 `dsh-sandbox-local` + `dsh-sandbox-policy`（默认 mode `workspace-write`）+ `dsh-permission-presets`（`read-only` / `workspace-write` / `danger-full-access` 三档）。`dsh-fs-sandbox` 的语义是**写受限、读不受限**：`writeText`/`editText`/`patchText`/`deleteFile`/`moveFile` 被限制在 **session workspace 或平台临时目录**内，拒绝返回 `FS_SANDBOX_DENIED`；`dsh-bash-sandbox` 用同一套边界。
+
+**结论**：M1–M2 里"只能缩小不能提权"确实是提示词自律；**M3b 起，引擎派发的任务会话是真 fence**（见 §4.5），而 Bot 自己的会话不受这套约束。
 
 **分版策略（v1.1 消除矛盾）**：
 
 | 版本 | 隔离手段 |
 |---|---|
 | **M1–M2** | 软隔离 + **产物端校验**：引擎只采信落在 `runs/<runId>/<node>/` 且登记到 `meta.json` 的工件；写到别处的产出不算数 |
-| **M3** | 嵌套走引擎派发（M3a）；沙箱是 M3b：`parts.js:2187 openTaskPart` 传子目录 + 子策略；`permissions.js` 加 per-task override；`tools.restrict/guard` 限制工具 |
+| **M3** | M3a 嵌套走引擎派发；M3b 引擎任务强制 `workspace-write`，工具白名单兜底 |
 
 注意 `workspace-write` 是**写**沙箱，读与 memory 仍共享。
+
+**已知边界（不假装）**：只覆盖 fs 与 bash 两个族；读不受限（worker 能读 run 目录之外的文件，这是 DSH 的语义，不是漏洞）；若部署把后端换成 `fs-local`，preset 会「设置成功」但 fence 失效——所以**真机必须验「越权写真的被拒」，不能只看 preset 名**。
 
 ### 4.4 会话与目录
 
 - Task Agent：一个 Session + `runs/<runId>/<node>/`
 - Worker：一个 Session + 子目录
 - Session 丢失 ≠ 数据丢失：状态以事件为准（§5.4）
+
+### 4.5 引擎任务的沙箱（M3b）
+
+**引擎派发的每一个 task 会话（manager 与 worker）在 `startTask` 之后强制设 `workspace-write` preset，不管 Bot 或群本身配了什么**——包括 Bot 配了 `danger-full-access` 的情况。要放宽必须在 pipeline 节点上显式写 `sandbox: danger-full-access`，并且放行要留痕（日志或事件里有理由），不能默默继承。
+
+1. **workspace 根 = 任务目录**：manager = `<runDir>/<node>/`，worker = `<runDir>/<node>/workers/<taskId>/`。于是 worker 写 `<node>/S0.md` 被 DSH 拒，manager 写它正常（它是汇总者）。M3a 真机上 worker 写 `workers/<taskId>/` 成功而宿主 cwd 是 harness 目录，这是「按 session workspace 生效」的旁证；**越权写被拒要到 M3b 真机才验**（见 §4.3 已知边界）。
+2. **为什么不做"路径字符串检查"**：那是提示词自律的另一种形态，模型换个写法就绕过去了。DSH 的 fence 在工具层统一生效，fs 与 bash 两个族同一套 policy。
+3. **工具白名单**：引擎任务会话统一拒 `task_*`、`group_goal`、`ask_user`、`show_view`、`browser_handoff`、`schedule_*`、`request_secret`；worker 额外不挂 `worker_spawn` / `worker_list`（manager 仍有）。Bot 自己的会话不受这条影响。
+4. **拒绝之后**：返回 DSH 原生的 `FS_SANDBOX_DENIED`，**不包装成"提示"**；worker 因此失败 → `task.reported{failed}`，由 Task Agent 处置，不自动重试同一个越权动作。引擎**不许**把它当"环境问题"忽略——它就是失败。
 
 ---
 
