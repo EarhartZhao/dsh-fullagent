@@ -15,7 +15,7 @@ M3a 不依赖 M3b：先让三层**能跑**，再让它**跑得安全**。
 
 ## 1. 派发路径（已拍板：**A**，2026-12-01）
 
-| | A. 引擎派发（我推荐） | B. 真嵌套（原设计 §12.3-1） |
+| | A. 引擎派发（已拍板 2026-12-01） | B. 真嵌套（原设计 §12.3-1） |
 |---|---|---|
 | 派发者 | 引擎从**房间会话**调 `startTask`，父子关系只存在于 `events`（`task.spawned.parentTaskId`） | 放开 `bot-tasks.js` 守卫，Task Agent 从**自己的 task 会话**调 `startTask` |
 | host 改动 | 0 处 | 至少 4 处（守卫、`callerScopeOf`、`rejectIfTask`、继承 room/workDir/permission） |

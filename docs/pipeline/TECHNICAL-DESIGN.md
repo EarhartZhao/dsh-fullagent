@@ -101,7 +101,7 @@
 | Task | Task Agent | `manager` 模式：管对话、拆 worker、验收；`worker` 模式：自己干 | 随节点建，随节点结束回收 |
 | Executor | Worker | 干活 | 随拆解建，Task 结束回收 |
 
-> **v1 现实**：DSH 硬禁 task 内再开 task（`bot-tasks.js:357-358`）。所以 **M1–M2 用 `worker` 模式**，M3 改 host 后切 `manager` 模式。模式是节点定义上的一个字段，不是两套代码。
+> **v1 现实（M3 起）**：DSH 层仍然硬拒 task 内开 task（`bot-tasks.js:357-358`），但**嵌套不由 host 承担**：worker 由**引擎从房间会话派发**，父子关系只存在于事件（`task.spawned.parentTaskId`）。节点 `mode` 字段仍是 `worker` / `manager`，不是两套代码。
 
 ### 4.2 配额
 
@@ -142,6 +142,8 @@ depth 3: N = R × (1 + T + T·W)
 | 权限预设 | 全继承 | `permissions.js:37-40` |
 | 路径 | 仅显式传 workdir 时校验 | `bot-tasks.js:378-384` |
 
+表中「嵌套 task 硬拒」仍是事实；**M3 起由引擎绕开**——worker 由房间会话派发，不需要 DSH 的嵌套能力（见 §12.6）。
+
 **结论：所谓"只能缩小不能提权"是提示词自律，不是硬隔离。**
 
 **分版策略（v1.1 消除矛盾）**：
@@ -149,7 +151,7 @@ depth 3: N = R × (1 + T + T·W)
 | 版本 | 隔离手段 |
 |---|---|
 | **M1–M2** | 软隔离 + **产物端校验**：引擎只采信落在 `runs/<runId>/<node>/` 且登记到 `meta.json` 的工件；写到别处的产出不算数 |
-| **M3** | 半硬沙箱：`parts.js:2187 openTaskPart` 传子目录 + 子策略；`permissions.js` 加 per-task override；`tools.restrict/guard` 限制工具 |
+| **M3** | 嵌套走引擎派发（M3a）；沙箱是 M3b：`parts.js:2187 openTaskPart` 传子目录 + 子策略；`permissions.js` 加 per-task override；`tools.restrict/guard` 限制工具 |
 
 注意 `workspace-write` 是**写**沙箱，读与 memory 仍共享。
 
@@ -650,23 +652,27 @@ timer(deadline)─┘
 
 群 round 结束可以额外 `wake()`，但只能作**补充**。冷启动、排队释放、门禁等签这三种情况，靠 round 信号会全部停住。
 
-### 12.3 要改的 host 点（v1.1 修订，11 条）
+### 12.3 要改的 host 点（v1.1 登记，11 条；M3 起逐条标现状）
 
-| # | 位置 | 改什么 | 为什么 |
-|---|---|---|---|
-| 1 | `bot-tasks.js:357-358` | 放开"父是 task"的守卫 | 三层嵌套今天被硬禁 |
-| 2 | `bot-tasks.js` startTask | 从 `rt.taskBySession(parentSessionId)` 继承 `roomId`/`workDir`/`permission`/mandate；`depth` **由 host 从父任务推导** | task session 的 `groupOwner` 是 undefined，不继承就会丢掉群的 room 与权限，退回 Bot 自己的目录 |
-| 3 | `bot-tasks.js:1263-1265` | `callerScopeOf` 支持 task session | 现在对 task 直接返回 undefined，`task_send/stop/list` 全废 |
-| 4 | `bot-tasks.js:1275` | `rejectIfTask` 条件放开 | 同上 |
-| 5 | `openTaskPart` 之前 | 配额排队 | 建完 Session 再排就已经付了 fork 成本 |
-| 6 | `parts.js:2187 openTaskPart` | 传子目录 + 子策略（在 `applyPermission` 前生效） | 只改 `permissions.js` 一处不够 |
-| 7 | `permissions.js` | 新增 per-task override（`setPreset` 现在是模块内部函数） | 子会话默认全继承父权限 |
-| 8 | `tools.js` guard | 按房间禁 `group_goal`；子 agent 工具白名单走 `restrict/guard` | 方案 A 的前提 + 软隔离兜底 |
-| 9 | `channel.js:545 goal-control` | 改为发事件，不直接改 `room.goal` | 否则双写 |
-| 10 | 新增 `rt.engines` | engine 实例 + `run↔room↔taskId` 映射的生命周期：load 恢复、room 删除清理、多 run 隔离 | 现在没有归属 |
-| 11 | 新增 adapter 接 `rt.onTaskEvent` + `reconcileTasksAfterRestart` | 任务完成/失败/中断的入口，重启恢复 | 没有它"谁调 report"没有答案 |
+表不删——它是"哪些假设依赖 DS Bot 本体"的登记簿。选 A 之后大部分不再需要，但记录本身就是资产。
+
+| # | 位置 | 改什么 | 为什么 | 现状 |
+|---|---|---|---|---|
+| 1 | `bot-tasks.js:357-358` | 放开"父是 task"的守卫 | 三层嵌套今天被硬禁 | **M3 不做**（选 A：worker 从房间会话派发，不放开守卫） |
+| 2 | `bot-tasks.js` startTask | 从 `rt.taskBySession(parentSessionId)` 继承 `roomId`/`workDir`/`permission`/mandate；`depth` 由 host 从父任务推导 | task session 的 `groupOwner` 是 undefined，不继承就会丢掉群的 room 与权限 | **已做**（M1） |
+| 3 | `bot-tasks.js:1263-1265` | `callerScopeOf` 支持 task session | 现在对 task 直接返回 undefined，`task_send/stop/list` 全废 | **M3 不做**（选 A：Task Agent 用 `worker_spawn`，不需要 `task_*`） |
+| 4 | `bot-tasks.js:1275` | `rejectIfTask` 条件放开 | 同上 | **M3 不做**（同上） |
+| 5 | `openTaskPart` 之前 | 配额排队 | 建完 Session 再排就已经付了 fork 成本 | **已做**（M1） |
+| 6 | `parts.js:2187 openTaskPart` | 传子目录 + 子策略（在 `applyPermission` 前生效） | 只改 `permissions.js` 一处不够 | **M3b** |
+| 7 | `permissions.js` | 新增 per-task override（`setPreset` 现在是模块内部函数） | 子会话默认全继承父权限 | **M3b** |
+| 8 | `tools.js` guard | 按房间禁 `group_goal`；子 agent 工具白名单走 `restrict/guard` | 方案 A 的前提 + 软隔离兜底 | **已做**（M1/M2） |
+| 9 | `channel.js:545 goal-control` | 改为发事件，不直接改 `room.goal` | 否则双写 | **已做**（M2） |
+| 10 | 新增 `rt.engines` | engine 实例 + `run↔room↔taskId` 映射的生命周期 | 现在没有归属 | **已做**（M1） |
+| 11 | 新增 adapter 接 `rt.onTaskEvent` + `reconcileTasksAfterRestart` | 任务完成/失败/中断的入口，重启恢复 | 没有它"谁调 report"没有答案 | **已做**（M1） |
 
 `turns.js` **不改**——明确不作为驱动入口。
+
+**为什么选 A（引擎派发）而不是 B（真嵌套）**：M2 已经证明，凡是"假 host 形状与真 host 不一致"的地方，CI 全绿也会漏——四个真机 bug 全是这一类。A 不新增这类假设：worker 就是普通 task，走已经验过的派发/收报/重建路径；B 要在 DSH 的任务系统里再放开一批"扁平任务"假设，而这些假设只有真机能验。选 B 的唯一理由是将来要 Task Agent 用 DSH 原生的子任务界面；那时只换派发路径，事件模型不动（§12.6）。
 
 ### 12.4 adapter 职责
 
@@ -683,6 +689,19 @@ timer(deadline)─┘
 ### 12.5 seam 测试
 
 只保留一条 `goal-control → adapter` 的边界测试。其余全部下沉 `test/engine/`。不要在 `group_goal` 和引擎各留一套——两套实现必然漂移。
+
+### 12.6 嵌套派发（方案 A，M3a）
+
+**DSH 仍不允许 task 内开 task，我们不放开它**：worker 由引擎从**房间会话**派发，父子关系只存在事件里（`task.spawned.parentTaskId`）。M1/M2 的收报、重建、丢失检测、配额全部复用，不建第二套。
+
+1. **申请入口**：Task Agent 不直接拥有 `startTask`，用 `worker_spawn({ title, brief })`；该工具**只在引擎驱动的 task 会话里可见**（Bot 自己的会话里没有）。另有 `worker_list()` 只读投影，返回自己的 worker 与剩余名额——不是第二真相源。
+2. **深度**：`depth = parent.depth + 1`，要求 `<= quota.depth`；越限 `DepthExceeded`，一条事件都不写。
+3. **名额**：每个 Task 的 worker 上限 `workersPerTask`，达上限 `WorkerLimitExceeded`，同样不写事件；`done` / `failed` 立即释放名额。
+4. **taskId**：`${parentTaskId}#w<n>`，n 为该父任务已派过的 worker 数 + 1——**重放同一序列必须得到同一批 id**（事件溯源的要求）。
+5. **事件**：只加字段不加 kind——`task.spawned{ taskId, parentTaskId, nodeId, owner, depth, mode: 'worker', workersLimit }`。
+6. **结果回投**：worker 完成 → `onTaskEvent` → `task.reported` → `effects()` 给出 `relay`，引擎向**父 Task Agent 的会话**投一条结构化摘要（≤100 词：taskId、kind、工件路径、失败原因）。父会话已不在就记日志、不崩。
+7. **责任与节点状态**：worker 失败由派发它的 Task Agent 处置，超时由引擎杀；节点状态机不变——worker 的 report **不**直接改节点状态，节点只认自己那个 task 的 report。
+8. **目录**：`workdir = <runDir>/<node>/workers/<taskId>/`；M3a 只靠产物端校验，沙箱是 M3b。
 
 ---
 
@@ -768,7 +787,7 @@ Task Agent 的初始上下文只含：节点目标、上游工件清单（路径
 | **M0** | core：事件、图、状态、配额、对话、DoD 注册表 | ⑮–㉑ 先写成红，再全绿；core 边界静态扫描通过 |
 | **M1** | adapter + 单 Run 两层（`worker` 模式） | 一个真实任务跑完，`snapshot == replay`，I4 绿 |
 | **M2** | 门禁 + hash + 面板 | 四门禁可签/驳/回滚，I1–I3 绿 |
-| **M3** | 嵌套（`manager` 模式）+ 沙箱 | 改 host 11 条，三层跑通 |
+| **M3** | 嵌套（`manager` 模式，引擎派发）+ 沙箱 | 三层跑通；不动 host 守卫（方案 A） |
 | **M4** | 多 Run 排队、对话预算调优（v1.1） | 两个 Run 排队不互相饿死 |
 
 M1 前不改 `goals.js`（除方案 A 的只读适配）。
