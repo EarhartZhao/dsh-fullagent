@@ -130,6 +130,8 @@ export function apply(state, entry) {
       if (node === undefined) break
       node.status = 'active'
       node.blockedReason = 'running'
+      // A fresh attempt is not waiting any more; the panel measures from here.
+      delete node.blockedAt
       node.attempt = entry.attempt ?? (node.attempt ?? 0) + 1
       if (entry.taskId !== undefined) node.taskId = entry.taskId
       if (node.kind !== 'gate') state.quota.running = (state.quota.running ?? 0) + 1
@@ -173,7 +175,10 @@ export function apply(state, entry) {
           if (entry.reportKind === 'blocked') reportedNode.blockedReason = entry.blockedReason ?? 'blocked_external'
           if (entry.reportKind === 'failed') reportedNode.blockedReason = 'failed'
           if (entry.reportKind === 'handback') reportedNode.blockedReason = 'upstream'
-          if (entry.reportKind === 'failed' || entry.reportKind === 'blocked') reportedNode.status = 'blocked'
+          if (entry.reportKind === 'failed' || entry.reportKind === 'blocked') {
+            reportedNode.status = 'blocked'
+            if (at !== undefined) reportedNode.blockedAt = at
+          }
         }
       }
       break
@@ -183,6 +188,7 @@ export function apply(state, entry) {
       if (node !== undefined) {
         node.status = 'passed'
         node.blockedReason = null
+        delete node.blockedAt
         node.completedAt = at
         node.evidence = entry.evidence ?? null
       }
@@ -198,6 +204,7 @@ export function apply(state, entry) {
       node.lastRejected = { attempted: entry.attempted ?? null, reason: entry.reason ?? null, at, code: entry.code ?? null }
       if (entry.status !== undefined) node.status = entry.status
       if (entry.blockedReason !== undefined) node.blockedReason = entry.blockedReason
+      if ((entry.status === 'blocked' || entry.blockedReason !== undefined) && at !== undefined) node.blockedAt = at
       if (entry.release === true) decrementRunning(state)
       if (entry.reason === 'review-failed' && entry.taskId !== undefined) {
         const failedTask = state.tasks[entry.taskId]
@@ -211,6 +218,7 @@ export function apply(state, entry) {
       node.status = 'stale'
       node.blockedReason = 'upstream'
       node.staleReason = entry.reason ?? null
+      if (at !== undefined) node.blockedAt = at
       if (node.kind === 'gate') {
         const gate = state.gates[entry.nodeId]
         if (gate !== undefined) {
@@ -234,7 +242,10 @@ export function apply(state, entry) {
         task.lostReason = entry.reason ?? 'session lost'
       }
       const node = task === undefined ? undefined : state.nodes[task.nodeId]
-      if (node !== undefined) node.blockedReason = 'failed'
+      if (node !== undefined) {
+        node.blockedReason = 'failed'
+        if (at !== undefined) node.blockedAt = at
+      }
       break
     }
     case EVENT.TASK_REBUILT: {
@@ -267,6 +278,8 @@ export function apply(state, entry) {
         gate.openedAt = at
         gate.baseline = entry.baseline ?? []
         gate.decision = null
+        const opened = state.nodes[entry.gateId]
+        if (opened !== undefined && at !== undefined) opened.blockedAt = at
       }
       break
     }
@@ -334,7 +347,10 @@ export function apply(state, entry) {
     }
     case EVENT.QUOTA_BLOCKED: {
       const node = state.nodes[entry.nodeId]
-      if (node !== undefined) node.blockedReason = 'quota'
+      if (node !== undefined) {
+        node.blockedReason = 'quota'
+        if (at !== undefined) node.blockedAt = at
+      }
       state.quota.lastBlocked = { nodeId: entry.nodeId, reason: entry.reason, at }
       break
     }
@@ -354,7 +370,10 @@ export function apply(state, entry) {
         answered: null,
       }
       const node = state.nodes[entry.nodeId]
-      if (node !== undefined) node.blockedReason = 'human_decision'
+      if (node !== undefined) {
+        node.blockedReason = 'human_decision'
+        if (at !== undefined) node.blockedAt = at
+      }
       break
     }
     case EVENT.ATTENTION_ANSWERED: {

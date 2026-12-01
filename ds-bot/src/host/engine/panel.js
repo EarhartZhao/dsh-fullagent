@@ -1,0 +1,178 @@
+// The panel view model. Pure: it reads a snapshot and returns what a person needs on
+// the first screen. No files, no clock (`now` is injected), no I/O — the same input
+// always makes the same panel, which is what lets the model be asserted.
+import { blockedGroupOf } from './quota.js'
+import { descendantsOf } from './graph.js'
+
+export const PANEL_GROUPS = Object.freeze(['human', 'failed', 'upstream', 'quota', 'stalled'])
+const GROUP_TITLE = Object.freeze({
+  human: '等你处理',
+  failed: '失败待处置',
+  upstream: '上游卡住',
+  quota: '配额排队',
+  stalled: '超时无进展',
+})
+const GROUP_TONE = Object.freeze({
+  human: 'red',
+  failed: 'red',
+  upstream: 'yellow',
+  quota: 'yellow',
+  stalled: 'yellow',
+})
+const RED_REASONS = new Set(['human_gate', 'human_decision', 'failed'])
+const YELLOW_REASONS = new Set(['blocked_external', 'quota', 'stalled'])
+
+const nodesOf = state => (state.nodeOrder ?? []).map(id => state.nodes?.[id]).filter(Boolean)
+
+// A gate waiting for the user is a human block even though its node is 'active' with
+// blockedReason 'running': the gate being open is the reason nothing moves.
+function reasonOf(state, node) {
+  if (node.status === 'passed') return undefined
+  if (node.kind === 'gate') {
+    const gate = state.gates?.[node.id]
+    if (gate?.state === 'open') return 'human_gate'
+    if (gate?.state === 'signed') return undefined
+  }
+  const reason = node.blockedReason ?? null
+  if (reason === null || reason === 'running') return undefined
+  return reason
+}
+
+// When the wait started. Older snapshots may carry only a rejection or the gate's
+// openedAt; the panel must still order them deterministically instead of guessing now.
+function blockedAtOf(state, node) {
+  const gate = node.kind === 'gate' ? state.gates?.[node.id] : undefined
+  return node.blockedAt
+    ?? gate?.openedAt
+    ?? node.lastRejected?.at
+    ?? node.activatedAt
+    ?? state.startedAt
+    ?? state.updatedAt
+    ?? 0
+}
+
+// Ratio in [0, 1] or null. A number outside [0, 1] is an absolute count, not a ratio,
+// and is refused rather than guessed at same as a missing budget.
+export function budgetRatioOf(state) {
+  const raw = state.budget ?? state.quota?.budget ?? state.pipeline?.budget
+  if (raw === undefined || raw === null) return null
+  if (typeof raw === 'number') return raw >= 0 && raw <= 1 ? raw : null
+  if (typeof raw !== 'object') return null
+  const direct = raw.ratio ?? raw.usedRatio ?? raw.usage
+  if (typeof direct === 'number') return Math.min(1, Math.max(0, direct))
+  const used = raw.used ?? raw.tokensUsed ?? raw.spent
+  const limit = raw.limit ?? raw.tokenLimit ?? raw.total
+  if (typeof used === 'number' && typeof limit === 'number' && limit > 0) {
+    return Math.min(1, Math.max(0, used / limit))
+  }
+  return null
+}
+
+function compareItems(a, b) {
+  const weight = b.waitingMs * (1 + b.downstream) - a.waitingMs * (1 + a.downstream)
+  if (weight !== 0) return weight
+  return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0
+}
+
+// The nearest ancestor that is blocked for a real cause (a person, a failure, quota,
+// a stall or an open gate). Plain upstream nodes are consequences, not causes.
+function rootCauseOf(state, node, byId) {
+  let frontier = [...(node.needs ?? [])]
+  const seen = new Set()
+  while (frontier.length > 0) {
+    const level = [...new Set(frontier)].sort()
+    for (const id of level) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const candidate = byId.get(id)
+      if (candidate === undefined) continue
+      const reason = reasonOf(state, candidate)
+      if (reason !== undefined && reason !== 'upstream') return id
+    }
+    const next = []
+    for (const id of level) {
+      const candidate = byId.get(id)
+      if (candidate === undefined) continue
+      next.push(...(candidate.needs ?? []))
+    }
+    frontier = next
+  }
+  return node.id
+}
+
+export function panel(state = {}, { now } = {}) {
+  const nodes = nodesOf(state)
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  const staticNodes = state.pipeline?.nodes ?? []
+  const clock = Number.isFinite(now) ? now : (state.updatedAt ?? state.startedAt ?? 0)
+  const downstreamCount = id => descendantsOf(staticNodes, id).length
+
+  const items = []
+  for (const node of nodes) {
+    const reason = reasonOf(state, node)
+    if (reason === undefined) continue
+    const group = blockedGroupOf(reason)
+    if (group === null) continue
+    const at = blockedAtOf(state, node)
+    items.push({
+      nodeId: node.id,
+      reason,
+      group,
+      waitingMs: Math.max(0, clock - at),
+      downstream: downstreamCount(node.id),
+      at,
+    })
+  }
+
+  // All five groups are present as fixed slots (an empty one is a shell with count 0)
+  // so the panel layout never shifts; an empty slot is gray, never a false alarm.
+  const groups = PANEL_GROUPS.map(id => {
+    const sorted = items.filter(item => item.group === id).sort(compareItems)
+    return {
+      id,
+      title: GROUP_TITLE[id],
+      count: sorted.length,
+      tone: sorted.length > 0 ? GROUP_TONE[id] : 'gray',
+      items: sorted.map(item => ({ nodeId: item.nodeId, reason: item.reason, waitingMs: item.waitingMs, downstream: item.downstream, at: item.at })),
+    }
+  })
+
+  const countOf = id => groups.find(group => group.id === id)?.count ?? 0
+  const human = countOf('human')
+  const blocked = countOf('failed') + countOf('upstream') + countOf('stalled')
+  const quota = countOf('quota')
+  const running = Number(state.quota?.running ?? 0)
+  const budget = budgetRatioOf(state)
+
+  const parts = []
+  if (human > 0) parts.push(`等你处理 ${human}`)
+  if (blocked > 0) parts.push(`卡住 ${blocked}`)
+  if (quota > 0) parts.push(`配额排队 ${quota}`)
+  if (running > 0) parts.push(`在跑 ${running}`)
+  if (budget !== null) parts.push(`预算 ${Math.round(budget * 100)}%`)
+  const line = parts.length === 0 ? '没有进行中的节点' : parts.join(' · ')
+
+  const upstreamItems = items.filter(item => item.group === 'upstream').sort(compareItems)
+  const byRoot = new Map()
+  for (const item of upstreamItems) {
+    const node = byId.get(item.nodeId)
+    const root = node === undefined ? item.nodeId : rootCauseOf(state, node, byId)
+    if (!byRoot.has(root)) byRoot.set(root, [])
+    byRoot.get(root).push(item.nodeId)
+  }
+  const folds = [...byRoot.entries()]
+    .map(([root, ids]) => ({ root, blockedCount: ids.length, items: ids }))
+    .sort((a, b) => (b.blockedCount - a.blockedCount) || (a.root < b.root ? -1 : a.root > b.root ? 1 : 0))
+
+  const tone = items.some(item => RED_REASONS.has(item.reason))
+    ? 'red'
+    : items.some(item => YELLOW_REASONS.has(item.reason)) ? 'yellow' : 'gray'
+
+  return {
+    head: { human, blocked, quota, running, budget },
+    line,
+    tone,
+    groups,
+    folds,
+  }
+}

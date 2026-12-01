@@ -16,6 +16,8 @@ import { fileURLToPath } from 'node:url'
 import * as core from './engine/core.js'
 import { createJournal } from './engine/journal.js'
 import { EVENT } from './engine/events.js'
+import { descendantsOf } from './engine/graph.js'
+import { panel } from './engine/panel.js'
 import { createPump } from './pump.js'
 
 const ACTIVE_TASK = new Set(['queued', 'working', 'blocked'])
@@ -170,7 +172,7 @@ export function createEngineAdapter({
   save,
   warn,
   materialize = true,
-  gateTimeoutMs = 0,
+  gateTimeoutMs = 6 * 60 * 60 * 1000,
   setTimer,
   clearTimer,
 } = {}) {
@@ -208,7 +210,15 @@ export function createEngineAdapter({
   } catch {
     // no failed dispatch yet
   }
+  // Gates already reminded once; a decision clears the entry so a later open can remind again.
   const gateReminders = new Set()
+  // Gate id -> the deadline armed when it opened. The adapter clock and the journal
+  // clock are the same in production; keeping the moment here also makes the delay
+  // exact when a test injects its own clock.
+  const gateDeadlines = new Map()
+  // Gate ids whose changed artifacts were already announced in this open epoch, so
+  // several changes (or several files) notify once, not once per change.
+  const gateChangeNotified = new Set()
   // A node works in its own directory under the run directory: the DoD scripts find
   // run.json by walking up from there, and `<runDir>/<nodeId>/meta.json` is where the
   // adapter looks when a task reports.
@@ -292,7 +302,20 @@ export function createEngineAdapter({
       artifacts: node.artifacts.map(item => ({ path: item.path, sha256: item.sha256 })),
     }))
     const gates = Object.values(state.gates).map(gate => {
-      const bound = (gate.decision?.bound ?? gate.baseline ?? []).map(item => ({ path: item.path, sha256: item.sha256 }))
+      // `changed` compares what the card was opened with against what is registered
+      // now. It is a display fact; the signature itself is still checked by the core.
+      const changedPaths = new Set((gate.baseline ?? [])
+        .filter(item => (state.artifacts[item.path]?.sha256 ?? null) !== item.sha256)
+        .map(item => item.path))
+      // For an open gate `bound` is what a signature would cover now (the registered
+      // hash, not the opened-time baseline); `changed` says the baseline moved.
+      const bound = gate.decision?.bound
+        ? gate.decision.bound.map(item => ({ path: item.path, sha256: item.sha256, changed: changedPaths.has(item.path) }))
+        : (gate.baseline ?? []).map(item => ({
+            path: item.path,
+            sha256: state.artifacts[item.path]?.sha256 ?? item.sha256,
+            changed: changedPaths.has(item.path),
+          }))
       return {
         gateId: gate.id,
         state: gate.state,
@@ -301,6 +324,8 @@ export function createEngineAdapter({
         bound,
         ifRejected: gate.ask.map(item => item.ifRejected),
         hashPreview: bound.map(item => shortHash(item.sha256)).join(' · '),
+        changed: changedPaths.size > 0,
+        changedBinds: [...changedPaths],
         decision: gate.decision === null ? null : { by: gate.decision.by, note: gate.decision.note ?? null },
       }
     })
@@ -325,6 +350,7 @@ export function createEngineAdapter({
       gates,
       cards: gates,
       attention,
+      panel: panel(state, { now: now() }),
       tasks: Object.values(state.tasks).map(task => ({
         taskId: task.id,
         nodeId: task.nodeId,
@@ -367,10 +393,61 @@ export function createEngineAdapter({
     const gate = state.gates[effect.gateId]
     const card = cardOf(effect.gateId) ?? { gateId: effect.gateId, ask: effect.ask ?? [], binds: effect.binds ?? [], bound: [], ifRejected: effect.ifRejected ?? [], hashPreview: '' }
     const questions = (gate?.ask ?? effect.ask ?? []).map(item => `- ${item.q}（不签：${item.ifRejected}）`).join('\n')
-    notifyUser(`门禁 ${effect.gateId} 待你决定。\n${questions}\n绑定工件：${(gate?.binds ?? effect.binds ?? []).join(', ')}`, card)
-    if (gateTimeoutMs > 0 && !gateReminders.has(effect.gateId)) {
-      gateReminders.add(effect.gateId)
-      pump.arm(now() + gateTimeoutMs)
+    const changed = card.changed === true ? '\n工件已变更，请重新确认。' : ''
+    notifyUser(`门禁 ${effect.gateId} 待你决定。\n${questions}\n绑定工件：${(gate?.binds ?? effect.binds ?? []).join(', ')}${changed}`, card)
+    if (gateTimeoutMs > 0 && !gateDeadlines.has(effect.gateId)) {
+      const deadline = now() + gateTimeoutMs
+      gateDeadlines.set(effect.gateId, deadline)
+      pump.arm(deadline)
+    }
+  }
+
+  function formatWait(ms) {
+    return ms >= 3_600_000 ? `${(ms / 3_600_000).toFixed(1)} 小时` : `${Math.max(1, Math.round(ms / 60_000))} 分钟`
+  }
+
+  // A gate nobody answered is the delay a person needs to hear about once. The check
+  // also re-arms the pump to the earliest open deadline every pass.
+  function gateTimeoutsDue() {
+    if (!(gateTimeoutMs > 0)) return false
+    const state = journal.state()
+    let notified = false
+    for (const gate of Object.values(state.gates)) {
+      if (gate.state !== 'open') continue
+      if (gateReminders.has(gate.id)) continue
+      const due = gateDeadlines.get(gate.id)
+        ?? (Number.isFinite(gate.openedAt) ? gate.openedAt + gateTimeoutMs : null)
+      if (due === null) continue
+      if (due > now()) {
+        gateDeadlines.set(gate.id, due)
+        pump.arm(due)
+        continue
+      }
+      gateReminders.add(gate.id)
+      const blocked = descendantsOf(state.pipeline?.nodes ?? [], gate.id).length
+      notifyUser(`门禁 ${gate.id} 已等待 ${formatWait(Math.max(0, now() - gate.openedAt))}：${gate.ask.length} 个问题待你决定，签了能放行 ${blocked} 个节点。`)
+      notified = true
+    }
+    return notified
+  }
+
+  // §8.4: an open gate whose bound file changed under the card. One notice per
+  // changed set; signing still uses the current hashes and the core compares them.
+  function noticeGateChanges() {
+    const state = journal.state()
+    for (const gate of Object.values(state.gates)) {
+      if (gate.state !== 'open') {
+        gateChangeNotified.delete(gate.id)
+        continue
+      }
+      const changed = (gate.baseline ?? []).filter(item => (state.artifacts[item.path]?.sha256 ?? null) !== item.sha256)
+      if (changed.length === 0) {
+        gateChangeNotified.delete(gate.id)
+        continue
+      }
+      if (gateChangeNotified.has(gate.id)) continue
+      gateChangeNotified.add(gate.id)
+      notifyUser(`门禁 ${gate.id} 绑定的工件已变更，请重新确认后再签：${changed.map(item => item.path).join(', ')}`)
     }
   }
 
@@ -556,6 +633,8 @@ export function createEngineAdapter({
       }
       if (!activated) break
     }
+    gateTimeoutsDue()
+    noticeGateChanges()
     return progress
   }
 
@@ -804,8 +883,26 @@ export function createEngineAdapter({
       return { events: produced, view: sync() }
     }
     const gateId = String(input.gateId ?? input.nodeId ?? '')
-    if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject'].includes(action)) {
+    if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke'].includes(action)) {
       throw Object.assign(new Error(`Unknown engine action "${action}".`), { code: 'bot/invalid' })
+    }
+    if (action === 'revoke' || action === 'gate-revoke') {
+      // A signature can be taken back; the core appends a reopened event and stales
+      // the gate and everything under it, and the pump re-dispatches.
+      const produced = commit((snapshot) => core.sign(snapshot, {
+        gateId,
+        decision: 'revoke',
+        note: input.note,
+        by: 'human',
+        at: now(),
+      }))
+      gateReminders.delete(gateId)
+      gateDeadlines.delete(gateId)
+      gateChangeNotified.delete(gateId)
+      await runEffects(produced)
+      const staleCount = produced.filter(entry => entry.kind === EVENT.NODE_STALE).length
+      notifyUser(`门禁 ${gateId} 的签字已撤销，${staleCount} 个节点重新排队。原因：${String(input.note ?? '').trim()}`)
+      return { events: produced, view: sync() }
     }
     const reject = action === 'reject' || action === 'gate-reject'
     let produced
@@ -819,6 +916,9 @@ export function createEngineAdapter({
         by: 'human',
         at: now(),
       }))
+      gateReminders.delete(gateId)
+      gateDeadlines.delete(gateId)
+      gateChangeNotified.delete(gateId)
     } else {
       const gate = state.gates[gateId]
       if (gate === undefined) throw Object.assign(new Error(`Unknown gate "${gateId}".`), { code: 'bot/invalid' })
@@ -836,6 +936,8 @@ export function createEngineAdapter({
         at: now(),
       }))
       gateReminders.delete(gateId)
+      gateDeadlines.delete(gateId)
+      gateChangeNotified.delete(gateId)
     }
     await runEffects(produced)
     return { events: produced, view: sync() }

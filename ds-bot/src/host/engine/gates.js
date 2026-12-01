@@ -57,15 +57,32 @@ export function sign(state, input = {}) {
   if (found === undefined) fail('IllegalTransition', `Unknown gate "${gateId}".`, { gateId })
   const { gate, node } = found
   if (node.kind !== 'gate') fail('IllegalTransition', `"${gateId}" is not a gate.`, { gateId, kind: node.kind })
-  const readyAfterStale = node.status === 'stale' && node.needs.every(need => state.nodes[need]?.status === 'passed')
-  if ((node.status !== 'active' && !readyAfterStale) || (gate.state !== 'open' && gate.state !== 'signed')) {
-    fail('IllegalTransition', `Gate "${gateId}" is not open for a decision.`, { gateId, status: node.status, state: gate.state })
-  }
   if (input.by !== undefined && String(input.by) !== 'human') {
     fail('GateNotSignable', `Gate "${gateId}" is signed by the user, not by an agent.`, { gateId, by: String(input.by) })
   }
   const rawDecision = String(input.decision ?? 'approve')
   const decision = rawDecision === 'approved' ? 'approve' : rawDecision === 'rejected' ? 'reject' : rawDecision
+  // Revoking a signature is checked before the open/active condition: a signed gate
+  // has already passed, so the normal decision gate would refuse it.
+  if (decision === 'revoke') {
+    if (gate.state !== 'signed') {
+      fail('IllegalTransition', `Gate "${gateId}" is ${gate.state}; only a signed gate can be revoked.`, { gateId, state: gate.state })
+    }
+    const revokedNote = String(input.note ?? '').trim()
+    if (revokedNote === '' || WEAK_NOTE.test(revokedNote)) {
+      fail('IllegalTransition', `A revocation needs a specific reason, not "${revokedNote}".`, { gateId })
+    }
+    const stale = staleDownstream(state, gateId, `gate ${gateId} signature revoked`)
+    const events = [
+      event(EVENT.GATE_REOPENED, { gateId, reason: 'revoked', by: 'human', note: revokedNote }),
+      ...stale,
+    ]
+    return result(events, { accepted: true, decision, gateId, staleCount: stale.length })
+  }
+  const readyAfterStale = node.status === 'stale' && node.needs.every(need => state.nodes[need]?.status === 'passed')
+  if ((node.status !== 'active' && !readyAfterStale) || (gate.state !== 'open' && gate.state !== 'signed')) {
+    fail('IllegalTransition', `Gate "${gateId}" is not open for a decision.`, { gateId, status: node.status, state: gate.state })
+  }
   if (decision === 'approve') {
     const bound = Array.isArray(input.bound) ? input.bound : Array.isArray(input.binds) ? input.binds : []
     if (!bound.every(isBound)) fail('StaleArtifact', `Gate "${gateId}" needs a sha256 for every bound artifact.`, { gateId })
