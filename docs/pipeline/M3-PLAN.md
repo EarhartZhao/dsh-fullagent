@@ -62,7 +62,16 @@ worker_spawn({ title, brief })   // 只在这些会话里可见
 - 深度 ≤ `depth`（默认 3，可配到 4）
 - 全局同时调模型的轮次 ≤ `globalRunning`（默认 8），超出排队不拒绝（`quota.blocked`）
 
-**计数口径**：`workers.active` 只有三种状态占额度——`queued`、`working`、`reported`；`done`/`failed`/`lost` 立即释放。
+**计数口径（M3a 定稿）**：
+
+- **占额集合 = `queued | working | lost`**
+- **任何 report 即释放**：`ready` / `failed` / `blocked` / `handback` / `attention` 一到，名额立刻还回去
+- **`task.lost` 不减名额**，`task.rebuilt` 也不加——一进一出抵消，两边都不动
+
+两条理由：
+
+1. worker 的 report **就是它的终点**——不存在把 worker 变成 `done` 的事件，所以"报告即释放"；如果按"reported 占额度"字面执行，父任务会永远占满名额，一个 worker 都派不出去。
+2. lost 的 worker **还等着重建**，此刻若减名额，父任务会在重建前多派一个，重建回来 `+1` 就超过 `workersPerTask`——上限会被自己的恢复机制击穿。
 
 ## 5. worker 的结果怎么回到 Task Agent（决定）
 

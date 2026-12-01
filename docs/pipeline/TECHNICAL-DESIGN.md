@@ -696,7 +696,9 @@ timer(deadline)─┘
 
 1. **申请入口**：Task Agent 不直接拥有 `startTask`，用 `worker_spawn({ title, brief })`；该工具**只在引擎驱动的 task 会话里可见**（Bot 自己的会话里没有）。另有 `worker_list()` 只读投影，返回自己的 worker 与剩余名额——不是第二真相源。
 2. **深度**：`depth = parent.depth + 1`，要求 `<= quota.depth`；越限 `DepthExceeded`，一条事件都不写。
-3. **名额**：每个 Task 的 worker 上限 `workersPerTask`，达上限 `WorkerLimitExceeded`，同样不写事件；`done` / `failed` 立即释放名额。
+3. **名额**：每个 Task 的 worker 上限 `workersPerTask`，达上限 `WorkerLimitExceeded`，同样不写事件。占额集合 = `queued | working | lost`；**任何 report（ready/failed/blocked/handback/attention）即释放**；`task.lost` **不减**、`task.rebuilt` **不加**（一进一出抵消）。
+   - 报告即释放：worker 的 report 就是它的终点，没有事件会把 worker 变成 `done`；按"reported 占额"执行会让父任务永远满额。
+   - lost 不释放：它还等着重建，此刻减额会让父任务多派一个，重建回来 `+1` 就击穿上限。
 4. **taskId**：`${parentTaskId}#w<n>`，n 为该父任务已派过的 worker 数 + 1——**重放同一序列必须得到同一批 id**（事件溯源的要求）。
 5. **事件**：只加字段不加 kind——`task.spawned{ taskId, parentTaskId, nodeId, owner, depth, mode: 'worker', workersLimit }`。
 6. **结果回投**：worker 完成 → `onTaskEvent` → `task.reported` → `effects()` 给出 `relay`，引擎向**父 Task Agent 的会话**投一条结构化摘要（≤100 词：taskId、kind、工件路径、失败原因）。父会话已不在就记日志、不崩。
