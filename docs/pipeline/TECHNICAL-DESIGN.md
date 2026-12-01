@@ -701,9 +701,18 @@ timer(deadline)─┘
    - lost 不释放：它还等着重建，此刻减额会让父任务多派一个，重建回来 `+1` 就击穿上限。
 4. **taskId**：`${parentTaskId}#w<n>`，n 为该父任务已派过的 worker 数 + 1——**重放同一序列必须得到同一批 id**（事件溯源的要求）。
 5. **事件**：只加字段不加 kind——`task.spawned{ taskId, parentTaskId, nodeId, owner, depth, mode: 'worker', workersLimit }`。
-6. **结果回投**：worker 完成 → `onTaskEvent` → `task.reported` → `effects()` 给出 `relay`，引擎向**父 Task Agent 的会话**投一条结构化摘要（≤100 词：taskId、kind、工件路径、失败原因）。父会话已不在就记日志、不崩。
+6. **结果回投**：worker 完成 → `onTaskEvent` → `task.reported` → `effects()` 给出 `relay`（≤100 词：taskId、kind、工件路径、失败原因）。**投递规则见下「manager 续期」**——不能一律 `deliver` 到父会话。
 7. **责任与节点状态**：worker 失败由派发它的 Task Agent 处置，超时由引擎杀；节点状态机不变——worker 的 report **不**直接改节点状态，节点只认自己那个 task 的 report。
 8. **目录**：`workdir = <runDir>/<node>/workers/<taskId>/`；M3a 只靠产物端校验，沙箱是 M3b。
+
+#### manager 续期（席位结束 ≠ 交付，M3a 真机修正）
+
+1. **语义**：manager 有活跃 worker（`queued | working | lost`）时，回合结束**不产生** `task.reported`；报告只由「没有活跃 worker 的那一轮」产生。一个 worker 都没拆的 manager 照常报告。
+2. **续期**：最后一个 worker 报告后，引擎用**同一个引擎 `taskId`** 重新派一轮 manager（新宿主 task/session），brief 附上所有 worker 摘要，并写明「现在把它们汇总成节点声明的 `outputs` 并结束回合」。新的宿主 task/session 写回 `dispatched`，并重新 `attachWorkerTools`（它还是 manager）。
+3. **去重**：两个 worker 几乎同时报告时**只续期一次**（判据：活跃子任务为 0 且本轮未派过）；续期轮开始前不重复派。
+4. **座位还活着**（manager 没有结束回合）时，worker 报告仍走 `deliver` 投到父会话，不续期。
+5. **循环**：续期轮里 manager 又拆了新 worker，就再等一轮；depth 与名额仍由 core 兜住，不额外加限制。
+6. **为什么不能靠「同一会话再投一条消息」**：DS Bot 的 task 在回合结束时就结算了，那个会话不再是可唤醒的席位。真机证据：events 只到 worker 的 `task.reported`，manager 没有任何 report，relay 投过去落到了**群会话**——节点永远等不到交付。
 
 ---
 

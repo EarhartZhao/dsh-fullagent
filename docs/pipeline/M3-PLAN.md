@@ -75,7 +75,13 @@ worker_spawn({ title, brief })   // 只在这些会话里可见
 
 ## 5. worker 的结果怎么回到 Task Agent（决定）
 
-worker 完成 → `rt.onTaskEvent` → 引擎 `task.reported` → 引擎向 **Task Agent 的会话**投一条结构化摘要（≤100 词）：`{ taskId, kind, evidence 摘要, artifacts[], 下一步选项 }`。Task Agent 决定继续拆、汇总上报、还是把失败上报给角色 Agent。
+worker 完成 → `rt.onTaskEvent` → 引擎 `task.reported` → 引擎向 **Task Agent 的会话**投一条结构化摘要（≤100 词）：`{ taskId, kind, evidence 摘要, artifacts[], 下一步选项 }`。Task Agent 决定继续拆、汇总上报、还是把失败上报给角色 Agent。（这句只在**席位还活着**时成立，席位已结束的走下一条修正。）
+
+**但席位会结束（M3a 真机修正）**：manager 拆完 worker 后回合结束，DS Bot 就把这个 task 结算掉了，那个会话不再是可唤醒的席位——`deliver` 投过去会落到群会话，节点永远等不到交付。所以：
+
+- manager 有活跃 worker（`queued | working | lost`）时，回合结束**不产生** `task.reported`，报告只由「没有活跃 worker 的那一轮」产生；
+- 最后一个 worker 报告后，引擎用**同一个引擎 taskId** 重新派一轮 manager（新宿主 task/session），brief 附上全部 worker 摘要，并写明「汇总成节点声明的 `outputs` 并结束回合」；
+- 两个 worker 同时报告只续期一次；座位还活着时仍走 `deliver`，不续期；续期轮里又拆新 worker 就再等一轮。
 
 **失败责任**沿用既有规则：worker 失败由派发它的 Task Agent 处置，超时由引擎杀；Task Agent 失败再上溯到角色 Agent。
 
