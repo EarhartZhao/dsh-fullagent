@@ -328,6 +328,20 @@ export function apply(state, entry) {
         gate.state = 'rejected'
         gate.decision = { target: entry.target, reasonCode: entry.reasonCode, note: entry.note ?? '', at }
       }
+      // The blamed node keeps the decision that sent it back, so its next dispatch
+      // can say what a person found wrong instead of repeating the same work blind.
+      // `lastRejected` stays reserved for an illegal task report.
+      const target = entry.target === undefined ? undefined : state.nodes[entry.target]
+      if (target !== undefined) {
+        target.lastRejection = {
+          gateId: entry.gateId,
+          target: entry.target,
+          reasonCode: entry.reasonCode ?? null,
+          note: entry.note ?? '',
+          attempt: target.attempt ?? 0,
+          at,
+        }
+      }
       break
     }
     case EVENT.GATE_REOPENED: {

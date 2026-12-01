@@ -2,7 +2,7 @@
 // the first screen. No files, no clock (`now` is injected), no I/O — the same input
 // always makes the same panel, which is what lets the model be asserted.
 import { blockedGroupOf } from './quota.js'
-import { descendantsOf } from './graph.js'
+import { ancestorsOf, descendantsOf } from './graph.js'
 
 export const PANEL_GROUPS = Object.freeze(['human', 'failed', 'upstream', 'quota', 'stalled'])
 const GROUP_TITLE = Object.freeze({
@@ -83,30 +83,33 @@ function compareItems(a, b) {
   return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0
 }
 
-// The nearest ancestor that is blocked for a real cause (a person, a failure, quota,
-// a stall or an open gate). Plain upstream nodes are consequences, not causes.
-function rootCauseOf(state, node, byId) {
-  let frontier = [...(node.needs ?? [])]
+// The ancestor a chain of upstream blocks really comes from: the topmost ancestor that
+// has not passed yet and still has something below it. An active or stale ancestor
+// counts — after a gate rejection the blamed node is running again, and folding each
+// downstream node onto itself would hide the one line a person needs.
+function rootCauseOf(state, node, byId, staticNodes) {
   const seen = new Set()
-  while (frontier.length > 0) {
-    const level = [...new Set(frontier)].sort()
-    for (const id of level) {
-      if (seen.has(id)) continue
-      seen.add(id)
-      const candidate = byId.get(id)
-      if (candidate === undefined) continue
-      const reason = reasonOf(state, candidate)
-      if (reason !== undefined && reason !== 'upstream') return id
-    }
-    const next = []
-    for (const id of level) {
-      const candidate = byId.get(id)
-      if (candidate === undefined) continue
-      next.push(...(candidate.needs ?? []))
-    }
-    frontier = next
+  const queue = [...(node.needs ?? [])]
+  const candidates = new Set()
+  while (queue.length > 0) {
+    const id = queue.shift()
+    if (seen.has(id)) continue
+    seen.add(id)
+    const candidate = byId.get(id)
+    if (candidate === undefined) continue
+    if (candidate.status !== 'passed' && descendantsOf(staticNodes, id).length > 0) candidates.add(id)
+    queue.push(...(candidate.needs ?? []))
   }
-  return node.id
+  if (candidates.size === 0) return node.id
+  // A candidate below another candidate is a consequence, not a root: keep only the
+  // topmost ones, then prefer the widest blast radius (ties by node id).
+  const topmost = [...candidates].filter(id => {
+    const above = ancestorsOf(staticNodes, id)
+    return ![...candidates].some(other => other !== id && above.has(other))
+  })
+  const pool = topmost.length > 0 ? topmost : [...candidates]
+  pool.sort((a, b) => (descendantsOf(staticNodes, b).length - descendantsOf(staticNodes, a).length) || (a < b ? -1 : a > b ? 1 : 0))
+  return pool[0]
 }
 
 export function panel(state = {}, { now } = {}) {
@@ -165,7 +168,7 @@ export function panel(state = {}, { now } = {}) {
   const byRoot = new Map()
   for (const item of upstreamItems) {
     const node = byId.get(item.nodeId)
-    const root = node === undefined ? item.nodeId : rootCauseOf(state, node, byId)
+    const root = node === undefined ? item.nodeId : rootCauseOf(state, node, byId, staticNodes)
     if (!byRoot.has(root)) byRoot.set(root, [])
     byRoot.get(root).push(item.nodeId)
   }

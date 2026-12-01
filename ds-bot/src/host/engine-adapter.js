@@ -150,6 +150,20 @@ function renderBrief({ pipeline, state, node, workDir, artifacts }) {
   if (node.kind !== 'gate' && typeof state.brief === 'string' && state.brief.trim() !== '') {
     lines.push("The user's request, verbatim:", '', state.brief, '', 'Everything below serves that request.')
   }
+  // A rework round carries the gate decision that sent it back. Keyed on the runtime
+  // attempt, not on the node alone: a later activation for another reason must not
+  // look like the same rejection.
+  const runtime = state.nodes?.[node.id]
+  const rejection = runtime?.lastRejection
+  // Only the round that immediately follows the rejection is the rework round; a later
+  // activation for another reason must not carry the old decision.
+  if (rejection !== undefined && rejection !== null && (runtime?.attempt ?? 0) === (rejection.attempt ?? 0) + 1) {
+    const note = String(rejection.note ?? '').trim()
+    const sentence = note === ''
+      ? `Previous attempt was rejected at gate ${rejection.gateId}: ${rejection.reasonCode ?? 'rejected'}.`
+      : `Previous attempt was rejected at gate ${rejection.gateId}: ${rejection.reasonCode ?? 'rejected'} — ${note}${/[.。!！?？]$/.test(note) ? '' : '.'}`
+    lines.push(`${sentence} Fix exactly what the reviewer named; the other outputs may be reused if they still match.`, '')
+  }
   lines.push(
     `Engine run "${state.runId}" of pipeline "${pipeline?.pipeline ?? ''}", node "${node.id}" (${node.kind}).`,
     `You are the ${node.owner} agent responsible for this node. Work inside ${workDir}.`,
