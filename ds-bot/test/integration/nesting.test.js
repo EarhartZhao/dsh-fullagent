@@ -213,11 +213,25 @@ test('[I-N8] manager 还有 worker 在跑就不许交付；worker 都回报后�
   await adapter.pump()
   assert.equal(nodeStatus(w.snapshot(), 'S0'), 'active', 'worker 回报本身不改节点')
 
-  // manager 再来一次：这回子任务都结束了，才正常报告。
-  writeNodeMeta(w.dir, 'S0', [{ path: 'S0.md', content: '两块汇总', sha256: sha256('S0.md') }])
-  await host.emitTask({ type: 'task.completed', taskId: managerRt.id, sessionId: managerRt.sessionId, botId: 'bot-pm', status: 'done' })
+  // 续期发生：最后一个 worker 回来后，引擎重派了一轮 manager（新宿主 task/session）。
+  assert.equal(host.tasks.length, 4, '最后一个 worker 回报后续期一轮 manager')
+  const continued = host.tasks.at(-1)
+  assert.notEqual(continued.id, managerRt.id)
+
+  // 旧席位迟到的完成事件说了不算：它不能当续期轮的交付证据。
+  await host.emitTask({
+    type: 'task.completed', taskId: managerRt.id, sessionId: managerRt.sessionId,
+    title: managerRt.title, botId: 'bot-pm', status: 'done',
+  })
   await adapter.pump()
-  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'passed', 'worker 都回报后 manager 的交付要被接受')
+  assert.equal(managerReports(w, parentTaskId).length, 0, '旧席位的完成不许落成报告')
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'active', '旧席位的完成不许改节点状态')
+
+  // 续期那一轮结束：这才正常报告，产物闭合后节点 passed。
+  writeNodeMeta(w.dir, 'S0', [{ path: 'S0.md', content: '两块汇总', sha256: sha256('S0.md') }])
+  await completeInHost(host, continued)
+  await adapter.pump()
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'passed', '续期轮的交付要被接受')
   const reported = w.known().filter(entry => entry.kind === 'task.reported')
   assert.ok(reported.some(entry => entry.reportKind === 'ready'), '交付要落成一条 ready 的 task.reported')
   adapter.dispose()
@@ -231,5 +245,125 @@ test('[I-N9] manager 一个 worker 都没拆：照常交付，不能被等待逻
   await host.emitTask({ type: 'task.completed', taskId: managerRt.id, sessionId: managerRt.sessionId, botId: 'bot-pm', status: 'done' })
   await adapter.pump()
   assert.equal(nodeStatus(w.snapshot(), 'S0'), 'passed')
+  adapter.dispose()
+})
+
+// 真机 M3a 第二轮抓到的：manager 的回合一结束，DS Bot 就把那个 task 结算了，worker 的
+// relay 只能落到群会话。于是引擎必须在最后一个 worker 回报后「续期」一轮 manager，
+// 用同一个引擎 taskId 重派，摘要进 brief，由这一轮汇总交付。
+const engineIdOf = task => String(task.title).match(/\[([^\]]+)\]/)?.[1]
+
+function finishWorker(w, task, name) {
+  const dir = join(w.dir, 'S0', 'workers', engineIdOf(task))
+  writeWorkerMeta(dir, [{ path: `${name}.md`, content: name, sha256: sha256(name) }])
+}
+
+const managerReports = (w, taskId) => w.known()
+  .filter(entry => entry.kind === 'task.reported' && entry.taskId === taskId)
+
+async function completeInHost(host, task) {
+  await host.emitTask({
+    type: 'task.completed', taskId: task.id, sessionId: task.sessionId, botId: 'bot-pm', status: 'done',
+  })
+}
+
+test('[I-N10] 续期恰好一次：最后一个 worker 回报后才重派 manager，brief 带摘要与汇总指令', async (t) => {
+  const def = pipeline([manager('S0')])
+  const { w, host, adapter, parentTaskId } = await start(t, def)
+  await requestWorker(adapter, parentTaskId, { title: '做接口', brief: '把接口做出来' })
+  await requestWorker(adapter, parentTaskId, { title: '做页面', brief: '把页面做出来' })
+  const managerRt = host.tasks[0]
+  const [worker1, worker2] = [host.tasks[1], host.tasks[2]]
+
+  await completeInHost(host, managerRt)
+  await adapter.pump()
+  assert.equal(host.tasks.length, 3, 'manager 提前结束回合不派新一轮')
+  assert.equal(managerReports(w, parentTaskId).length, 0)
+
+  // 第一个 worker 回报：仍有活跃子任务，什么都不该发生。
+  finishWorker(w, worker1, 'w1')
+  await completeInHost(host, worker1)
+  await adapter.pump()
+  assert.equal(host.tasks.length, 3, '还有活跃子任务时不许续期')
+  assert.equal(host.delivered.length, 0, '席位已结束，也不该往旧会话投递')
+  assert.equal(managerReports(w, parentTaskId).length, 0)
+
+  // 最后一个 worker 回报：恰好续期一次。
+  finishWorker(w, worker2, 'w2')
+  await completeInHost(host, worker2)
+  await adapter.pump()
+  assert.equal(host.tasks.length, 4, '最后一个 worker 回报后恰好新派一次')
+  const continued = host.tasks[3]
+  assert.match(String(continued.title), /S0#1/, '续期还是同一个引擎 taskId')
+  assert.match(String(continued.brief), /S0#1#w1/, '续期 brief 要带第一个 worker 的摘要')
+  assert.match(String(continued.brief), /S0#1#w2/, '续期 brief 要带第二个 worker 的摘要')
+  assert.match(String(continued.brief), /S0\.md/, '续期 brief 要说清汇总成哪个产物')
+
+  await adapter.pump()
+  assert.equal(host.tasks.length, 4, '已续期标记生效：不许重复派')
+  adapter.dispose()
+})
+
+test('[I-N11] 续期那一轮正常交付：一条 ready 的 task.reported，产物闭合后节点 passed', async (t) => {
+  const def = pipeline([manager('S0')])
+  const { w, host, adapter, parentTaskId } = await start(t, def)
+  await requestWorker(adapter, parentTaskId, { title: '做接口', brief: '把接口做出来' })
+  await requestWorker(adapter, parentTaskId, { title: '做页面', brief: '把页面做出来' })
+  const managerRt = host.tasks[0]
+  const [worker1, worker2] = [host.tasks[1], host.tasks[2]]
+  await completeInHost(host, managerRt)
+  await adapter.pump()
+  finishWorker(w, worker1, 'w1')
+  await completeInHost(host, worker1)
+  await adapter.pump()
+  finishWorker(w, worker2, 'w2')
+  await completeInHost(host, worker2)
+  await adapter.pump()
+
+  const continued = host.tasks[3]
+  assert.equal(managerReports(w, parentTaskId).length, 0, '续期轮还没结束，先不许报告')
+  writeNodeMeta(w.dir, 'S0', [{ path: 'S0.md', content: '两块汇总', sha256: sha256('S0.md') }])
+  await completeInHost(host, continued)
+  await adapter.pump()
+
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'passed', '续期轮结束就该交付')
+  const reported = managerReports(w, parentTaskId)
+  assert.equal(reported.length, 1, 'manager 全程只有一条交付报告')
+  assert.equal(reported[0].reportKind, 'ready')
+  adapter.dispose()
+})
+
+test('[I-N12] 座位还活着：worker 回报走 deliver，不续期也不新派', async (t) => {
+  const def = pipeline([manager('S0')])
+  const { w, host, adapter, parentTaskId } = await start(t, def)
+  await requestWorker(adapter, parentTaskId, { title: '做接口', brief: '把接口做出来' })
+  const worker = host.tasks[1]
+  finishWorker(w, worker, 'w1')
+  await completeInHost(host, worker)
+  await adapter.pump()
+
+  assert.equal(host.tasks.length, 2, 'manager 没结束回合时不续期')
+  assert.equal(host.delivered.length, 1, '摘要投进还活着的父会话')
+  assert.equal(host.delivered[0].sessionId, host.tasks[0].sessionId)
+  assert.equal(managerReports(w, parentTaskId).length, 0)
+  adapter.dispose()
+})
+
+test('[I-N13] 两个 worker 几乎同时回报：只续期一次', async (t) => {
+  const def = pipeline([manager('S0')])
+  const { w, host, adapter, parentTaskId } = await start(t, def)
+  await requestWorker(adapter, parentTaskId, { title: '做接口', brief: '把接口做出来' })
+  await requestWorker(adapter, parentTaskId, { title: '做页面', brief: '把页面做出来' })
+  const managerRt = host.tasks[0]
+  const [worker1, worker2] = [host.tasks[1], host.tasks[2]]
+  await completeInHost(host, managerRt)
+  await adapter.pump()
+
+  finishWorker(w, worker1, 'w1')
+  finishWorker(w, worker2, 'w2')
+  // 不 pump，两个完成事件一起进来：续期判据必须挡住第二次。
+  await Promise.all([completeInHost(host, worker1), completeInHost(host, worker2)])
+  await adapter.pump()
+  assert.equal(host.tasks.length, 4, '并发回报也只续期一次')
   adapter.dispose()
 })
