@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { nodeStatus, world } from '../engine/harness.js'
 import { createEngineAdapter } from '../../src/host/engine-adapter.js'
-import { install as installEngineHost } from '../../src/host/engine-host.js'
+import { install as installEngineHost, validateEnginePaths } from '../../src/host/engine-host.js'
 import { createJournal } from '../../src/host/engine/journal.js'
 import { createFakeHost, gate, pipeline, sha256, work, writeNodeMeta } from './fake-host.js'
 
@@ -367,4 +367,31 @@ test('[R11] 走 openEngine 的默认超时真的是 6h（真机曾被 ?? 0 关�
   await late.pump()
   assert.equal(host.notifications.length, 1, '只提醒一次')
   host.rt.closeEngine('room-1')
+})
+
+// 真机 M3a 抓到的：没有文件夹的群，run 会落到 DSH 数据目录里，startTask 直接拒绝，
+// 派单退避三次白等 12 分钟。入口就该拒绝，恢复时也该跳过这种群。
+test('[R12] 没有文件夹的群起不了引擎：openEngine 拒绝，recover 跳过', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'm2-nofolder-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const room = { id: 'room-x', name: 'NoFolder', engine: { runId: 'r1' } }
+  const rt = {
+    home,
+    state: { rooms: { 'room-x': room } },
+    roomOf: id => (id === 'room-x' ? room : undefined),
+    save: async () => {},
+    warn() {},
+  }
+  installEngineHost(rt)
+
+  assert.match(String(validateEnginePaths(room)), /folder/i, '判据在 validateEnginePaths 里，channel 不另写一份')
+  assert.throws(
+    () => rt.openEngine('room-x'),
+    error => error?.code === 'bot/refused' && /folder/i.test(error.message),
+    '没有文件夹的群必须被 bot/refused 拒绝',
+  )
+  assert.equal(rt.engines.size, 0, '被拒时不得建出半截 adapter')
+
+  await rt.recoverEngines()
+  assert.equal(rt.engines.size, 0, 'recover 跳过没有文件夹的群，不抛错')
 })
