@@ -92,7 +92,21 @@ test('[seam] goal-control reject：白名单目标 stale，敷衍理由被拒且
   assert.equal(w.snapshot().gates[gateId].state, 'open', '被拒的驳回不能改动门禁')
 
   await adapter.onGoalControl({ action: 'reject', gateId, target: 'S0', reasonCode: 'scope', note: 'S0 缺 non-goal，退回重写' })
-  assert.equal(w.snapshot().gates[gateId].state, 'open', '驳回后 gate 回 open')
+  // 被驳回的是上游 S0：G1 此刻不该再等人签，它先等上游重跑。签一个上游还在 stale 的
+  // gate，等于让人确认一份还不存在的新版本。
+  assert.equal(w.snapshot().gates[gateId].state, 'closed', '驳回后下游 gate 先关闭，等上游重跑')
+  assert.notEqual(w.snapshot().gates[gateId].state, 'open', '被驳回的下游 gate 不能仍然可签')
   assert.equal(nodeStatus(w.snapshot(), 'S0'), 'stale', '被驳回的目标 stale')
+
+  // 上游重跑：stale → active → 交活 → passed，G1 必须自己重新打开。
+  w.attempt(() => w.core.activate(w.snapshot(), 'S0'))
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'active', 'stale 的上游要能重新开始')
+  w.attempt(() => w.core.report(w.snapshot(), {
+    nodeId: 'S0', taskId: w.taskIdOf('S0'), kind: 'ready', evidence: 'S0 重写完成',
+    artifacts: [{ path: 'S0.md', sha256: sha('S0') }], checks: [{ id: 'artifact-exists', exitCode: 0 }],
+  }))
+  await adapter.pump()
+  assert.equal(w.snapshot().gates[gateId].state, 'open', 'S0 重新跑过之后 G1 再次打开')
+  assert.equal(nodeStatus(w.snapshot(), gateId), 'active')
   adapter.dispose()
 })

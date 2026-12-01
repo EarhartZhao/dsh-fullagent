@@ -228,3 +228,19 @@ test('[P7] panel 是纯投影：同输入同输出，state 一变就跟着变', 
   assert.equal(passed.head.blocked, 0, 'F1 过了之后不该再被算作卡住')
   assert.equal(passed.line, '没有进行中的节点')
 })
+
+// 规则 2 的防线：gate.state === 'open' 只说明上次打开过，不说明此刻能签。
+// 上游还没通过时它等的是上游，人签了也只会被 core 拒。
+test('[P8] gate 标着 open 但上游没过：算 upstream，不算等你签', () => {
+  const nodes = [
+    node('S0', { status: 'stale', reason: 'upstream', wait: MIN }),
+    node('G2', { kind: 'gate', status: 'stale', reason: 'upstream', needs: ['S0'], wait: MIN }),
+  ]
+  const state = stateOf(nodes, { running: 0 })
+  state.gates.G2.state = 'open' // 旧事件或异常序列留下的形状
+
+  const view = panel(state, { now: NOW })
+  assert.equal(view.head.human, 0, '签不了的 gate 不能算「等你处理」')
+  assert.equal(groupOf(view, 'human').count, 0)
+  assert.ok(groupOf(view, 'upstream').items.some(item => item.nodeId === 'G2'))
+})

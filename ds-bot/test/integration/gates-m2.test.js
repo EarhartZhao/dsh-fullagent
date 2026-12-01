@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { nodeStatus, world } from '../engine/harness.js'
 import { createEngineAdapter } from '../../src/host/engine-adapter.js'
+import { install as installEngineHost } from '../../src/host/engine-host.js'
 import { createFakeHost, gate, pipeline, sha256, work, writeNodeMeta } from './fake-host.js'
 
 const HOUR = 3_600_000
@@ -268,4 +269,55 @@ test('[I8] 已签 gate 的工件变更：reopen + 下游 stale + 恰好一条通
   assert.equal(nodeStatus(w.snapshot(), 'S1'), 'stale')
   assert.equal(host.notifications.length, 1, '已签变更也恰好一条，M1 只断言了 reopen')
   adapter.dispose()
+})
+
+// R9：被上游波及的 gate 不是「等你签」。G1 签过 → G2 打开 → 撤销 G1：G2 先等上游，
+// 面板上 human 只能剩 G1 一个。真机上这里显示过「2 个待签」。
+test('[R9] 撤销 G1 后，下游 G2 不能被面板算成「等你签」', async (t) => {
+  const def = pipeline([
+    work('S0', 'pm'),
+    gate('G1', ['S0']),
+    gate('G2', ['G1']),
+    work('S1', 'dev', ['G2']),
+  ])
+  const { w, adapter } = await openGate(t, { def })
+  await sign(adapter, 'G1')
+  assert.equal(w.snapshot().gates.G2.state, 'open', '签完 G1，G2 打开等签')
+
+  await adapter.onGoalControl({ action: 'revoke', gateId: 'G1', note: '设计看错了' })
+  await adapter.pump()
+
+  const view = adapter.view()
+  assert.equal(view.gates.find(card => card.gateId === 'G2').state, 'closed', '下游 gate 回 closed，不是 open')
+  assert.equal(view.panel.head.human, 1, '只有 G1 在等人')
+  const human = view.panel.groups.find(group => group.id === 'human')
+  assert.deepEqual(human.items.map(item => item.nodeId), ['G1'], 'G2 不在 human 组')
+  const upstream = view.panel.groups.find(group => group.id === 'upstream')
+  assert.ok(upstream.items.some(item => item.nodeId === 'G2'), 'G2 落在 upstream 组')
+  adapter.dispose()
+})
+
+// R10：DS Bot 的 local-agents 也往 rt 上挂 engineOf（语义是「模型用哪个 CLI 引擎」），
+// 且它后 install。两个 Bots 共用一个名字时，面板按钮拿到的是字符串。
+test('[R10] engineOf 命名冲突：pipelineEngineOf 才是 adapter，engineOf 留给模型引擎', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'm2-engineof-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const room = { id: 'room-1', name: 'SDLC', workDir: dir }
+  const rt = {
+    home: dir,
+    // local-agents 的形状：同一个名字，返回的是模型引擎名，不是 adapter。
+    engineOf: () => 'deepseek',
+    state: { rooms: { 'room-1': room } },
+    roomOf: id => (id === 'room-1' ? room : undefined),
+    save: async () => {},
+    warn() {},
+  }
+  installEngineHost(rt)
+  assert.equal(rt.engineOf('room-1'), 'deepseek', 'engineOf 必须仍归模型引擎')
+
+  const engine = rt.openEngine('room-1', { dir: join(dir, '.dsh', 'engine', 'room-1') })
+  assert.equal(rt.pipelineEngineOf('room-1'), engine, '面板入口要拿到同一个 adapter')
+  assert.equal(typeof rt.pipelineEngineOf('room-1')?.onGoalControl, 'function', '不能是字符串')
+  assert.equal(typeof rt.engineOf('room-1'), 'string', '模型引擎的语义没被顶掉')
+  engine.dispose()
 })
