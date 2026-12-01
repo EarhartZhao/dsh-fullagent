@@ -224,7 +224,14 @@ export function createEngineAdapter({
   // fresh round with the accumulated summaries; the engine task id never changes.
   const waitingManagers = new Map()
   const pendingRelays = new Map()
+  // Kept as defence in depth: the synchronous "any active child?" check already makes
+  // two relays unable to both start a continuation, so removing this flag does not
+  // turn a test red. I-N13 covers the observable rule (one continuation per batch).
   const renewedManagers = new Set()
+  // Host task ids and sessions replaced by a continuation or a rebuild. Their events
+  // must never be mapped to the new seat: in a real host every event carries its
+  // title, so the title alone would match the new round (same task id).
+  const retired = new Set()
   const gateReminders = new Set()
   // Gate id -> the deadline armed when it opened. The adapter clock and the journal
   // clock are the same in production; keeping the moment here also makes the delay
@@ -531,11 +538,19 @@ export function createEngineAdapter({
     const title = worker ? `[${effect.taskId}] worker of ${effect.parentTaskId}` : `[${effect.taskId}] ${node.id}`
     const started = await dispatcher(sessionId, { title, brief: finalBrief, workdir })
     const rtTaskId = started?.task?.id ?? started?.id ?? started
+    const nextSessionId = started?.sessionId ?? sessionId
+    // A continuation or a rebuild replaces the seat for the same engine task. The
+    // replaced host ids are retired so their late events cannot report for the new one.
+    const previous = dispatched.get(effect.taskId)
+    if (previous !== undefined) {
+      if (previous.rtTaskId !== undefined && previous.rtTaskId !== rtTaskId) retired.add(previous.rtTaskId)
+      if (previous.sessionId !== undefined && previous.sessionId !== nextSessionId) retired.add(previous.sessionId)
+    }
     dispatched.set(effect.taskId, {
       rtTaskId,
       nodeId: node.id,
       botId: bot?.id ?? effect.agentId,
-      sessionId: started?.sessionId ?? sessionId,
+      sessionId: nextSessionId,
       workDir: workdir,
       title,
       parentTaskId: worker ? effect.parentTaskId : null,
@@ -985,6 +1000,10 @@ export function createEngineAdapter({
 
   function mappingOf(event) {
     const state = journal.state()
+    if (retired.has(event.taskId) || retired.has(event.sessionId)) {
+      log(`ignoring event for a retired seat ${event.taskId ?? event.sessionId}`)
+      return undefined
+    }
     // A task event may already carry the engine task id (tests and the dispatch
     // title do); in DSH it carries the host task id, which the map knows.
     const direct = state.tasks?.[event.taskId]
@@ -997,8 +1016,21 @@ export function createEngineAdapter({
     for (const [taskId, mapping] of dispatched) {
       if (mapping.sessionId !== undefined && mapping.sessionId === event.sessionId) return { taskId, ...mapping }
     }
-    const title = String(event.title ?? '')
-    const found = title.match(/^\[([^\]]+)\]/)
+    // Never guess from the title when the host gave a task id: a real host puts the
+    // title on every event, and a continuation round has the same title as the seat
+    // it replaced, so the title would map a retired seat's late event onto the new
+    // round. Title lookup only serves events that carry no task id at all.
+    if (event.taskId !== undefined && event.taskId !== null) {
+      const found = String(event.title ?? '').match(/^\[([^\]]+)\]/)
+      // Only the suspicious case is logged (the title names an engine task): every
+      // ordinary background task also passes through here, and logging all of them
+      // would flood the host log.
+      if (found !== null && dispatched.has(found[1])) {
+        log(`ignoring event for unknown host task ${event.taskId}; its title names ${found[1]} but it is not the current seat`)
+      }
+      return undefined
+    }
+    const found = String(event.title ?? '').match(/^\[([^\]]+)\]/)
     if (found !== null && dispatched.has(found[1])) return { taskId: found[1], ...dispatched.get(found[1]) }
     return undefined
   }
