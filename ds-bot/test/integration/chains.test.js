@@ -1,13 +1,15 @@
 // I1–I5 integration chains for M1: card → sign → hash invalidation → task event → restart.
 // Uses a fake host (no DSH, no real sessions). RED until engine-adapter.js lands.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { parse as parseYaml } from '../../../tools/lib/yaml.mjs'
 import { nodeStatus, world } from '../engine/harness.js'
 import { createEngineAdapter } from '../../src/host/engine-adapter.js'
+import { install as installEngineHost, validateEngineStart } from '../../src/host/engine-host.js'
 import { createFakeHost, gate, pipeline, sha256, work, writeNodeMeta } from './fake-host.js'
 
 const report = (w, nodeId) => w.attempt(() => w.core.report(w.snapshot(), {
@@ -110,6 +112,236 @@ test('[I5] 重启恢复：dispose 后同一目录重建 adapter，状态与视�
   assert.deepEqual(again.view(), before, '重启再 pump 不得重复派单或改动状态')
   assert.equal(w.known().length, eventsBefore, '没有新事实就不该写新事件')
   again.dispose()
+})
+
+// The three bugs that only a real DS Bot exposed. Each case builds the fake host in
+// the shape that hides nothing: a Bot whose id is not its name, a groupSessionFor that
+// answers {id, brief}, and a group that was just created (no sessions, no seen).
+async function startRun(w, def, host) {
+  const adapter = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir })
+  await adapter.start(def)
+  return adapter
+}
+
+test('[R1] 派单按角色名找 Bot（findBot）：只按 id 查会落空', async (t) => {
+  const def = pipeline([work('S0', '产品')])
+  const w = await world(t, def)
+  const host = createFakeHost({ dir: w.dir, bots: [{ id: 'bot-9', name: '产品' }] })
+  const adapter = await startRun(w, def, host)
+
+  assert.equal(host.rt.botOf('产品'), undefined, 'botOf 只认 id，这正是真 host 的行为')
+  assert.equal(host.tasks.length, 1, '角色名必须由 findBot 解析成 Bot 才能派单')
+  adapter.dispose()
+})
+
+test('[R2] groupSessionFor 返回 {id, brief}：派单必须传 id，不能把对象当会话 id', async (t) => {
+  const def = pipeline([work('S0', 'pm')])
+  const w = await world(t, def)
+  const host = createFakeHost({ dir: w.dir })
+  const adapter = await startRun(w, def, host)
+
+  assert.equal(host.tasks.length, 1)
+  assert.equal(typeof host.tasks[0].from, 'string', 'fromSessionId 必须是字符串')
+  assert.equal(host.tasks[0].from, 'session-room-1-bot-pm', '要的是 groupSessionFor 的 id 字段')
+  adapter.dispose()
+})
+
+test('[R3] 新建的群没有 sessions / seen：第一次派单不能崩', async (t) => {
+  const def = pipeline([work('S0', 'pm')])
+  const w = await world(t, def)
+  const host = createFakeHost({ dir: w.dir })
+  assert.equal(host.room.sessions, undefined, '夹具必须是新建群的形状')
+  assert.equal(host.room.seen, undefined, '夹具必须是新建群的形状')
+
+  const adapter = await startRun(w, def, host)
+  assert.equal(host.tasks.length, 1, '空 seen 不能让第一次派单抛 TypeError')
+  assert.deepEqual(host.room.seen, {}, 'groups.js 自己补 seen，adapter 不该假设它存在')
+  adapter.dispose()
+})
+
+test('[R4] engine-start 的 dir 必须落在房间文件夹内', async (t) => {
+  const room = { id: 'room-1', name: 'SDLC', workDir: mkdtempSync(join(tmpdir(), 'engine-room-')) }
+  t.after(() => rmSync(room.workDir, { recursive: true, force: true, maxRetries: 5 }))
+  const rt = {
+    home: mkdtempSync(join(tmpdir(), 'engine-home-')), state: { rooms: { 'room-1': room } },
+    roomOf: id => (id === room.id ? room : undefined), warn() {},
+  }
+  t.after(() => rmSync(rt.home, { recursive: true, force: true, maxRetries: 5 }))
+  installEngineHost(rt)
+
+  assert.throws(() => rt.openEngine('room-1', { dir: '/etc' }), /folder|inside|dir|文件夹/i, '房间外的 dir 必须拒绝')
+  assert.throws(() => rt.openEngine('room-1', { dir: join(room.workDir, '..', 'outside') }), /folder|inside|dir|文件夹/i, '用 .. 逃出房间也必须拒绝')
+  assert.equal(rt.engines.size, 0, '被拒时不得建出一半的 adapter')
+
+  // 房间内的目录照常可用，否则正常启动也会被挡住。
+  const engine = rt.openEngine('room-1', { dir: join(room.workDir, '.dsh', 'engine', 'run-1') })
+  assert.ok(engine !== undefined)
+  engine.dispose()
+
+  // 同一个入口还带着定义：入口校验必须一起挡住过大的图和非法的 DoD 命令。
+  assert.match(String(validateEngineStart(room, { pipeline: { nodes: Array.from({ length: 201 }, (_, i) => ({ id: `N${i}` })) } })), /limit|200/)
+  const shell = { pipeline: { nodes: [{ id: 'S0' }], dodRegistry: { bad: { cmd: 'node tools/x.mjs; rm -rf /' } } } }
+  assert.match(String(validateEngineStart(room, shell)), /tools\//)
+  assert.equal(validateEngineStart(room, { pipeline: { nodes: [{ id: 'S0' }], dodRegistry: { ok: { cmd: 'node tools/x.mjs {artifact}' } } } }), undefined)
+})
+
+// §10.2 backoff. A dispatch failure is not a dead node: 30s / 2min / 10min, then it
+// blocks. The clock is injected so the waits cost nothing and the delays themselves
+// are asserted, not just the eventual outcome.
+function fakeTimers(start = 0) {
+  let t = start
+  let seq = 0
+  const queue = []
+  const delays = []
+  const setTimer = (fn, ms) => {
+    const timer = { id: ++seq, fn, at: t + ms, cancelled: false }
+    delays.push(ms)
+    queue.push(timer)
+    return timer
+  }
+  const clearTimer = timer => { if (timer !== null && timer !== undefined) timer.cancelled = true }
+  // Moves the clock and fires every timer that comes due, earliest first, the way a
+  // real event loop would. A fired timer wakes the pump; the caller awaits `pump()`.
+  const advance = (ms) => {
+    const target = t + ms
+    for (;;) {
+      const due = queue.filter(timer => !timer.cancelled && timer.at <= target)
+        .sort((a, b) => a.at - b.at || a.id - b.id)
+      if (due.length === 0) break
+      for (const timer of due) {
+        timer.cancelled = true
+        t = timer.at
+        timer.fn()
+      }
+    }
+    t = target
+  }
+  return { delays, now: () => t, setTimer, clearTimer, advance, at: () => t }
+}
+
+const retryHost = (host, clock, attempts) => {
+  host.rt.startTask = async (_from, options = {}) => {
+    attempts.calls.push({ at: clock.at(), title: options.title })
+    if (attempts.remaining === 0) return { id: 'rt-task-1', sessionId: 'session-room-1-bot-pm' }
+    attempts.remaining -= 1
+    throw new Error(attempts.reason ?? 'gateway 503: no available channel')
+  }
+}
+
+test('[R5] 派单 503 按 30s / 2min 退避，成功即停', async (t) => {
+  const def = pipeline([work('S0', 'pm')])
+  const w = await world(t, def)
+  const host = createFakeHost({ dir: w.dir })
+  const clock = fakeTimers()
+  const attempts = { calls: [], remaining: 2 }
+  retryHost(host, clock, attempts)
+
+  const adapter = createEngineAdapter({
+    rt: host.rt, room: host.room, pipeline: def, dir: w.dir,
+    now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  await adapter.start(def)
+
+  assert.equal(attempts.calls.length, 1)
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'active', '一次失败不能立刻 blocked')
+  assert.deepEqual(clock.delays, [30_000], '第一次失败排 30s')
+
+  clock.advance(30_000)
+  await adapter.pump()
+  assert.equal(attempts.calls.length, 2)
+  assert.deepEqual(clock.delays, [30_000, 120_000], '第二次失败排 2min')
+
+  clock.advance(120_000)
+  await adapter.pump()
+  assert.equal(attempts.calls.length, 3, '第三次成功')
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'active', '派出去之后节点保持 active 等工作')
+  assert.deepEqual(clock.delays, [30_000, 120_000], '成功之后不再排定时器')
+  adapter.dispose()
+})
+
+test('[R6] 一直失败：4 次派单后 blocked，之后不再排定时器', async (t) => {
+  const def = pipeline([work('S0', 'pm')])
+  const w = await world(t, def)
+  const host = createFakeHost({ dir: w.dir })
+  const clock = fakeTimers()
+  const attempts = { calls: [], remaining: Number.MAX_SAFE_INTEGER }
+  retryHost(host, clock, attempts)
+
+  const adapter = createEngineAdapter({
+    rt: host.rt, room: host.room, pipeline: def, dir: w.dir,
+    now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  await adapter.start(def)
+  for (const wait of [30_000, 120_000, 600_000]) {
+    clock.advance(wait)
+    await adapter.pump()
+  }
+
+  assert.equal(attempts.calls.length, 4, '首次 + 三次重试')
+  assert.deepEqual(attempts.calls.map(call => call.at), [0, 30_000, 150_000, 750_000], '重试从失败点重新计时')
+  assert.deepEqual(clock.delays, [30_000, 120_000, 600_000])
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'blocked', '三次重试都失败才 blocked')
+
+  clock.advance(3_600_000)
+  await adapter.pump()
+  assert.equal(attempts.calls.length, 4, 'blocked 之后不能再派')
+  assert.deepEqual(clock.delays, [30_000, 120_000, 600_000], 'blocked 之后不再排定时器')
+  adapter.dispose()
+})
+
+test('[R7] 永久错误（unknown agent）只派一次就 blocked，不空等退避', async (t) => {
+  const def = pipeline([work('S0', 'pm')])
+  const w = await world(t, def)
+  const host = createFakeHost({ dir: w.dir })
+  const clock = fakeTimers()
+  const attempts = { calls: [], remaining: 99, reason: 'unknown agent "pm": no Bot on the team answers to it' }
+  retryHost(host, clock, attempts)
+
+  const adapter = createEngineAdapter({
+    rt: host.rt, room: host.room, pipeline: def, dir: w.dir,
+    now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  await adapter.start(def)
+
+  assert.equal(attempts.calls.length, 1, '永久错误重试也不会成功')
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'blocked')
+  assert.deepEqual(clock.delays, [], '永久错误不排退避定时器')
+  adapter.dispose()
+})
+
+test('[R8] 重启后按 retries.json 的原 deadline 继续，过期立即重试', async (t) => {
+  const def = pipeline([work('S0', 'pm')])
+  const w = await world(t, def)
+  const first = createFakeHost({ dir: w.dir })
+  const clock = fakeTimers()
+  const attempts = { calls: [], remaining: 1 }
+  retryHost(first, clock, attempts)
+  const firstAdapter = createEngineAdapter({
+    rt: first.rt, room: first.room, pipeline: def, dir: w.dir,
+    now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  await firstAdapter.start(def)
+  assert.equal(attempts.calls.length, 1)
+  firstAdapter.dispose()
+
+  const saved = JSON.parse(readFileSync(join(w.dir, 'retries.json'), 'utf8'))
+  const [taskId] = Object.keys(saved)
+  assert.equal(saved[taskId].nextAt, 30_000, '未到期的 deadline 要落盘')
+  assert.equal(saved[taskId].count, 1)
+
+  // 重启时已经过了原 deadline：不等新的 30s，直接重试。
+  clock.advance(45_000)
+  const again = createFakeHost({ dir: w.dir })
+  retryHost(again, clock, attempts)
+  const secondAdapter = createEngineAdapter({
+    rt: again.rt, room: again.room, pipeline: def, dir: w.dir,
+    now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  await secondAdapter.pump()
+  assert.equal(attempts.calls.length, 2, '过期后第一次 pump 就要重试')
+  assert.equal(attempts.calls[1].at, 45_000)
+  assert.equal(nodeStatus(w.snapshot(), 'S0'), 'active')
+  secondAdapter.dispose()
 })
 
 // The one integration case that must NOT use the fake runner: it proves the adapter's

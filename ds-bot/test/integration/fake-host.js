@@ -27,8 +27,21 @@ export const gate = (id, needs, extra = {}) => ({
   ...extra,
 })
 
-export function createFakeHost({ dir, runCheck = true }) {
-  const room = { id: 'room-1', name: 'SDLC', workDir: dir }
+// A team whose Bot id is not its name, because a pipeline names a role and the host
+// must resolve that role the way the real store does. Real-host bugs hid here before:
+// a fake that answers every id hid "role name looked up as an id", and a fake without
+// `groupSessionFor` hid "{id, brief} passed on as a session id".
+export const DEFAULT_BOTS = Object.freeze([
+  { id: 'bot-pm', name: 'pm' },
+  { id: 'bot-dev', name: 'dev' },
+])
+
+export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
+  const team = bots.map(bot => ({ ...bot }))
+  const byId = new Map(team.map(bot => [bot.id, bot]))
+  // A group that was just created: no `sessions` map and no `seen` map yet, only its
+  // members. That is the shape the first real dispatch died on.
+  const room = { id: 'room-1', name: 'SDLC', workDir: dir, members: team.map(bot => bot.id) }
   const tasks = []
   const notifications = []
   const logs = []
@@ -53,7 +66,27 @@ export function createFakeHost({ dir, runCheck = true }) {
     logRoom(_room, line) { logs.push(line) },
     save: async () => {},
     roomOf: id => (id === room.id ? room : undefined),
-    botOf: id => ({ id, name: id }),
+    // The real store's two lookups: botOf is id-only, findBot takes an id or a name.
+    botOf: id => byId.get(id),
+    findBot(ref) {
+      if (ref === undefined || ref === null) return undefined
+      if (byId.has(ref)) return byId.get(ref)
+      return team.find(bot => bot.name === ref)
+    },
+    // groups.js answers { id, brief }, keys Sessions by member id, and treats a member
+    // that is not an object in the group as gone (undefined), not as a new Session.
+    async groupSessionFor(target, member) {
+      if (member === null || typeof member !== 'object' || member.id === undefined) return undefined
+      if (!target.members.includes(member.id)) return undefined
+      target.sessions ??= {}
+      const known = target.sessions[member.id]
+      if (known !== undefined) return { id: known, brief: undefined }
+      target.seen ??= {}
+      delete target.seen[member.id]
+      const id = `session-${target.id}-${member.id}`
+      target.sessions[member.id] = id
+      return { id, brief: `brief of ${member.name}` }
+    },
     warn() {},
   }
   return {
