@@ -1137,6 +1137,66 @@ export function createEngineAdapter({
     return { handled, view: sync() }
   }
 
+  // Re-runs a blocked node's DoD over the files already on disk, without a new agent
+  // turn. A passing recheck closes the node; a failing one returns every check result
+  // so the caller can see which file failed and why.
+  async function recheckNode(nodeId) {
+    const node = journal.state().nodes?.[nodeId]
+    if (node === undefined) throw Object.assign(new Error(`Unknown node "${nodeId}".`), { code: 'bot/invalid' })
+    if (node.kind === 'gate') throw Object.assign(new Error(`"${nodeId}" is a gate; sign or reject it instead of rechecking.`), { code: 'IllegalTransition' })
+    if (node.status !== 'blocked' || node.blockedReason !== 'failed') {
+      throw Object.assign(new Error(`Node "${nodeId}" is ${node.status}; recheck only applies to a node blocked by a failed DoD.`), { code: 'IllegalTransition' })
+    }
+    const { dir, paths } = artifactListOf(node)
+    const artifacts = []
+    const missing = []
+    for (const path of paths) {
+      const hash = hashFile(join(dir, path))
+      if (hash === undefined) missing.push(path)
+      else artifacts.push({ path, sha256: hash })
+    }
+    let review
+    if (node.kind === 'review') {
+      const path = join(dir, paths[0] ?? node.outputs[0])
+      if (existsSync(path)) {
+        const text = readFileSync(path, 'utf8')
+        review = readReview === undefined ? parseReviewYaml(text) : readReview({ path, text, node })
+      }
+    }
+    const checks = runMachineChecks(node)
+    const forbidden = runForbidden(node)
+    try {
+      const produced = commit((snapshot) => core.recheck(snapshot, {
+        nodeId,
+        artifacts,
+        checks,
+        forbidden,
+        ...(review === undefined ? {} : { review }),
+        evidence: { rechecked: true, missing, checks },
+        at: now(),
+      }))
+      await runEffects(produced)
+      await pump.pump()
+      return { accepted: true, nodeId, events: produced, checks, forbidden, view: sync() }
+    } catch (error) {
+      const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
+      if (!expected.includes(error?.code)) throw error
+      return { accepted: false, nodeId, code: error.code, message: error.message, ...error.details, checks, forbidden, view: sync() }
+    }
+  }
+
+  // A fresh attempt for a blocked node: new task id, the failed task kept as history.
+  async function retryBlocked(nodeId) {
+    const node = journal.state().nodes?.[nodeId]
+    if (node === undefined) throw Object.assign(new Error(`Unknown node "${nodeId}".`), { code: 'bot/invalid' })
+    if (node.kind === 'gate') throw Object.assign(new Error(`"${nodeId}" is a gate; sign, reject or revoke it instead of retrying.`), { code: 'IllegalTransition' })
+    if (node.status !== 'blocked') throw Object.assign(new Error(`Node "${nodeId}" is ${node.status}; retry only applies to a blocked node.`), { code: 'IllegalTransition' })
+    const produced = commit((snapshot) => core.retryNode(snapshot, { nodeId, at: now() }))
+    await runEffects(produced)
+    await pump.pump()
+    return { accepted: true, nodeId, taskId: produced.taskId, events: produced, view: sync() }
+  }
+
   // User decisions: the gate card signs or rejects, the run pauses or resumes. The
   // gate binds the hashes the card shows; the core compares them with what it
   // registered and refuses a stale signature. Signing itself does not pump — the
@@ -1154,6 +1214,8 @@ export function createEngineAdapter({
       await runEffects(produced)
       return { events: produced, view: sync() }
     }
+    if (action === 'recheck') return recheckNode(String(input.nodeId ?? input.gateId ?? ''))
+    if (action === 'retry') return retryBlocked(String(input.nodeId ?? input.gateId ?? ''))
     const gateId = String(input.gateId ?? input.nodeId ?? '')
     if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke'].includes(action)) {
       throw Object.assign(new Error(`Unknown engine action "${action}".`), { code: 'bot/invalid' })

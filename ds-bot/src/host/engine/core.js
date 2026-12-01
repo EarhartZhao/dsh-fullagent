@@ -211,7 +211,9 @@ export function apply(state, entry) {
       }
       const task = entry.taskId === undefined ? undefined : state.tasks[entry.taskId]
       if (task !== undefined) task.status = 'done'
-      if (node !== undefined && node.kind !== 'gate') decrementRunning(state)
+      // A recheck closes a node whose failed report already released its slot; a
+      // second release would undercount the global gate.
+      if (node !== undefined && node.kind !== 'gate' && entry.release !== false) decrementRunning(state)
       break
     }
     case EVENT.NODE_REJECTED: {
@@ -529,6 +531,61 @@ export function activate(state, nodeId) {
     }))
   }
   return result(events, { accepted: true, nodeId, ...(node.kind === 'gate' ? {} : { taskId }) })
+}
+
+// Re-run the machine gates over a blocked node's existing artifacts, with no new agent
+// turn. On success it closes the node like a report; on failure it throws and writes
+// nothing, so the node stays blocked with its reason.
+export function recheck(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; sign or reject it instead of rechecking.`, { nodeId })
+  if (node.status !== 'blocked' || node.blockedReason !== 'failed') {
+    fail('IllegalTransition', `Node "${nodeId}" is ${node.status}${node.blockedReason === null ? '' : ` (${node.blockedReason})`}; recheck only applies to a node blocked by a failed DoD.`, { nodeId, status: node.status, blockedReason: node.blockedReason })
+  }
+  const checks = normalizeChecks(input.checks ?? input.machine)
+  const forbidden = normalizeForbidden(input.forbidden ?? input.forbiddenHits)
+  const rawArtifacts = normalizeArtifacts(input.artifacts)
+  checkMachine(state, node, checks)
+  checkForbidden(state, node, forbidden)
+  const artifacts = checkClosure(state, node, rawArtifacts)
+  if (node.kind === 'review') checkReview(state, node, input.review ?? (Array.isArray(input.checklist) ? { checklist: input.checklist } : undefined))
+  const make = nextEvent(state)
+  const events = []
+  for (const [path, sha256] of artifacts) {
+    const previous = state.artifacts[path]
+    if (previous?.sha256 === sha256) continue
+    if (previous === undefined) events.push(make(EVENT.ARTIFACT_REGISTERED, { nodeId, path, sha256, at: now(input) }))
+    else events.push(...changeArtifact(state, { nodeId, path, sha256, at: now(input) }))
+  }
+  events.push(make(EVENT.NODE_COMPLETED, {
+    nodeId,
+    evidence: input.evidence ?? null,
+    artifacts: [...artifacts].map(([path, sha256]) => ({ path, sha256 })),
+    release: false,
+    at: now(input),
+  }))
+  return result(tagEvents(events, input.id), { accepted: true, nodeId, rechecked: true })
+}
+
+// A new attempt for a blocked node: a fresh task id, the old failed task kept as history.
+export function retryNode(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; sign, reject or revoke it instead of retrying.`, { nodeId })
+  if (node.status !== 'blocked') fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; retry only applies to a blocked node.`, { nodeId, status: node.status })
+  const attempt = (node.attempt ?? 0) + 1
+  const taskId = `${nodeId}#${attempt}`
+  const make = nextEvent(state)
+  return result([
+    make(EVENT.NODE_ACTIVATED, { nodeId, attempt, taskId }),
+    make(EVENT.TASK_SPAWNED, {
+      taskId, nodeId, owner: node.owner, workersLimit: quotaOf(state).workersPerTask,
+      depth: 1, mode: node.mode ?? 'worker', parentTaskId: null,
+    }),
+  ], { accepted: true, nodeId, taskId, attempt })
 }
 
 // A manager task asks the engine for a worker. The engine owns the id and the quota;

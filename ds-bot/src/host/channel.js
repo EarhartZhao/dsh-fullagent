@@ -28,7 +28,7 @@ const LANGUAGES = {
 }
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
 // The goal panel's buttons that the engine answers when a room is engine-driven.
-const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke', 'pause', 'resume', 'stop'])
+const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke', 'recheck', 'retry', 'pause', 'resume', 'stop'])
 // The run-directory and definition checks live on the engine host, so every caller
 // of openEngine gets them, not only this HTTP route.
 
@@ -556,9 +556,17 @@ export function install(rt) {
             try {
               // The adapter records the decision; the pump then advances the run. A
               // sign with a stale card is refused by the core, not silently applied.
-              await engine.onGoalControl({ ...body, action })
+              const result = await engine.onGoalControl({ ...body, action })
               await engine.pump()
               await rt.save()
+              // A failed recheck keeps the node blocked; the caller gets each check's
+              // exit code and first output line, not a bare "DoDNotMet".
+              if (result?.accepted === false) {
+                const detail = (result.checks ?? [])
+                  .map(check => `${check.id} exit=${check.exitCode}${check.output ? `: ${check.output}` : ''}`)
+                  .join('; ')
+                return fail(`The node is still blocked (${result.code ?? 'DoDNotMet'})${detail === '' ? '' : ` — ${detail}`}`, 'bot/refused')
+              }
               return ok(view())
             } catch (error) {
               return fail(error.message ?? String(error), errorCode(error))
