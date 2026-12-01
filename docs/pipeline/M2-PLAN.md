@@ -107,9 +107,67 @@ panel(state, { now }) -> {
 
 `room.engine` 已经是完整投影，客户端只要读它就能画。本期只做**数据模型 + 文本首屏**（群里一条 5 行、以及 `view().panel`），图形工作流视图单独一期。等用户定。
 
-## 8. 出口（四条）
+## 8. 出口（四条，已满足）
 
-1. 四门禁可**签 / 驳 / 回滚**：I1–I3 保持绿，新增 I6（撤销）绿。
-2. 面板：20-Task fixture 断言 `line`、折叠、排序、`tone` 全过。
-3. 门禁超时提醒与签前变更标记各有 fake-clock 用例，且"恰好一条通知"被断言。
-4. 四套全绿（engine / integration / selftest / lint）+ **真机跑一次**：在隔离 `DSH_HOME` 里用一个 seed run 过 G1，签一次 → 撤销一次 → 下游 stale，事件与面板都从真 host 里读出来（不烧模型 token）。
+- [x] **1. 四门禁可签 / 驳 / 回滚**：I1–I3 保持绿，新增 I6（撤销）绿。
+- [x] **2. 面板**：20-Task fixture 断言 `line`、折叠、排序、`tone` 全过。
+- [x] **3. 超时提醒与签前变更**：各有 fake-clock 用例，且「恰好一条通知」被断言。
+- [x] **4. 四套全绿 + 真机跑一次**：隔离 `DSH_HOME` 里用 seed run 过 G1，签一次 → 撤销一次 → 下游 stale，事件与面板都从真 host 读出（不烧模型 token，见 §9）。
+
+**第 4 条的口径**：撤销本身发**一条**通知；「重新打开的门禁卡」是**另一条**消息——真机上就是两条不同的东西，不是重复通知。前者说"你撤了签字、下游 N 个节点已作废"，后者是新的待签卡片（带新基线）。
+
+## 9. 真机验证记录（M2）
+
+### 9.1 环境
+
+- `DSH_HOME=/tmp/dsh-m1-home`，profile `m1`，插件软链到本仓库；端口 3096，用完已关闭。
+- 全程不碰用户正在用的 DS Bot。
+
+### 9.2 跑法
+
+`engine-start` 起了一个两门禁的小 pipeline：G1 无上游、G2 `needs: [G1]`、`binds` 为空。不调模型、不烧 token——这一轮验的是门禁生命周期，不是 agent 产出。
+
+### 9.3 事件序列（12 条）
+
+```
+run.started
+→ node.activated(G1) → gate.opened(G1)
+→ gate.signed(G1, by human) → node.completed(G1)
+→ node.activated(G2) → gate.opened(G2)
+→ gate.reopened(G1, reason revoked, note)
+→ node.stale(G1, target G1) → node.stale(G2, target G1)
+→ node.activated(G1) → gate.opened(G1)
+```
+
+历史 `gate.signed` 保留（事件只追加）；`run.json` 重算后 G1 是 open、G2 是 closed。
+
+### 9.4 面板
+
+| 时刻 | 首屏 |
+|---|---|
+| 起始 | 「等你处理 1」（G1） |
+| 签完 | 「等你处理 1」（G2） |
+| 撤销后 | 「等你处理 1 · 卡住 1」 |
+
+撤销后 `folds = [{ root: 'G1', blockedCount: 1, items: ['G2'] }]`；五个组为空时是灰；`budget` 为 null，不出预算段。
+
+### 9.5 敷衍理由被拒
+
+撤销时 note 写「再改改」被拒，`gate.state` 与 `run.json` 均不动。
+
+### 9.6 重启恢复
+
+kill 进程后重起，引擎从磁盘恢复，门禁状态与重启前一致。
+
+### 9.7 真机抓到、假 host 抓不到的四个问题
+
+| # | 问题 | 为什么 CI 全绿还是漏了 |
+|---|---|---|
+| 1 | `rt.engineOf` 被 DS Bot 的 `local-agents` 覆盖 | 它也在 `rt` 上挂 `engineOf`，语义是「模型用哪个 CLI 引擎」，且**在我们之后 install**；同名不同义，覆盖后点签字报 `engine.onGoalControl is not a function`。假 host 里没有第二个安装者 |
+| 2 | 被撤销波及的下游 gate 仍算「等你签」 | 面板显示「等你处理 2」，但 G2 签了也会被 core 拒——它等的是上游。根因是 gate 被 stale 时 `state` 没关回 `closed`；这种状态序列只在真机上产生 |
+| 3 | `engine-host` 用 `?? 0` 把 6h 默认提醒关死 | 测试直接构造 adapter，从不走 host 的传参路径；真 host 里默认值被显式 `0` 覆盖，提醒永远不触发 |
+| 4 | gate 关回 `closed` 后旧 deadline 残留（开发评审发现） | 重启后 `gateDeadlines` / `gateReminders` 还留着上一轮记录，重新 open 时要么立即触发、要么 6h 从旧时刻算起 |
+
+### 9.8 结论
+
+**每个里程碑必须有一次真机跑，否则不算完。** 理由就是上面三个事实：命名冲突、状态序列、默认值覆盖——它们都不是逻辑错误，而是**接线与形状错误**，只有在真实的模块装配顺序、真实的事件序列、真实的默认值链路上才会暴露。
