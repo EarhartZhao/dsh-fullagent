@@ -1160,13 +1160,9 @@ export function createEngineAdapter({
   // Re-runs a blocked node's DoD over the files already on disk, without a new agent
   // turn. A passing recheck closes the node; a failing one returns every check result
   // so the caller can see which file failed and why.
-  async function recheckNode(nodeId) {
-    const node = journal.state().nodes?.[nodeId]
-    if (node === undefined) throw Object.assign(new Error(`Unknown node "${nodeId}".`), { code: 'bot/invalid' })
-    if (node.kind === 'gate') throw Object.assign(new Error(`"${nodeId}" is a gate; sign or reject it instead of rechecking.`), { code: 'IllegalTransition' })
-    if (node.status !== 'blocked' || node.blockedReason !== 'failed') {
-      throw Object.assign(new Error(`Node "${nodeId}" is ${node.status}; recheck only applies to a node blocked by a failed DoD.`), { code: 'IllegalTransition' })
-    }
+  // The files on disk judged by the node's own DoD: shared by recheck and harvest so a
+  // human-forced close always runs exactly the checks a normal report would.
+  function judgeNode(node) {
     const { dir, paths } = artifactListOf(node)
     const artifacts = []
     const missing = []
@@ -1183,8 +1179,17 @@ export function createEngineAdapter({
         review = readReview === undefined ? parseReviewYaml(text) : readReview({ path, text, node })
       }
     }
-    const checks = runMachineChecks(node)
-    const forbidden = runForbidden(node)
+    return { artifacts, missing, checks: runMachineChecks(node), forbidden: runForbidden(node), review }
+  }
+
+  async function recheckNode(nodeId) {
+    const node = journal.state().nodes?.[nodeId]
+    if (node === undefined) throw Object.assign(new Error(`Unknown node "${nodeId}".`), { code: 'bot/invalid' })
+    if (node.kind === 'gate') throw Object.assign(new Error(`"${nodeId}" is a gate; sign or reject it instead of rechecking.`), { code: 'IllegalTransition' })
+    if (node.status !== 'blocked' || node.blockedReason !== 'failed') {
+      throw Object.assign(new Error(`Node "${nodeId}" is ${node.status}; recheck only applies to a node blocked by a failed DoD.`), { code: 'IllegalTransition' })
+    }
+    const { artifacts, missing, checks, forbidden, review } = judgeNode(node)
     try {
       const produced = commit((snapshot) => core.recheck(snapshot, {
         nodeId,
@@ -1201,6 +1206,58 @@ export function createEngineAdapter({
     } catch (error) {
       const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
       if (!expected.includes(error?.code)) throw error
+      return { accepted: false, nodeId, code: error.code, message: error.message, ...error.details, checks, forbidden, view: sync() }
+    }
+  }
+
+  // Harvest a node whose seat already ended without sending its completion event. An
+  // in-flight host task means the work is still alive: harvest must not end it early.
+  async function harvestNode(nodeId) {
+    const state = journal.state()
+    const node = state.nodes?.[nodeId]
+    if (node === undefined) throw Object.assign(new Error(`Unknown node "${nodeId}".`), { code: 'bot/invalid' })
+    if (node.kind === 'gate') throw Object.assign(new Error(`"${nodeId}" is a gate; sign or reject it instead of harvesting.`), { code: 'IllegalTransition' })
+    if (node.status !== 'active') throw Object.assign(new Error(`Node "${nodeId}" is ${node.status}; harvest only applies to an active node whose task already ended.`), { code: 'IllegalTransition' })
+    const mapping = node.taskId === undefined ? undefined : dispatched.get(node.taskId)
+    if (mapping === undefined) throw Object.assign(new Error(`Node "${nodeId}" has no host task recorded; nothing to harvest.`), { code: 'IllegalTransition' })
+    if (typeof rt?.taskById !== 'function') throw Object.assign(new Error('This host cannot tell whether the task is still running; refusing to harvest.'), { code: 'IllegalTransition' })
+    const found = rt.taskById(mapping.rtTaskId)
+    const hostTask = found?.task ?? found
+    if (['queued', 'working', 'running'].includes(hostTask?.status)) {
+      throw Object.assign(new Error(`Task ${mapping.rtTaskId} is still ${hostTask.status}; harvest would end live work. Wait for it, or stop it first.`), { code: 'IllegalTransition' })
+    }
+    const { artifacts, missing, checks, forbidden, review } = judgeNode(node)
+    const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
+    try {
+      const produced = commit((snapshot) => core.harvest(snapshot, {
+        nodeId,
+        artifacts,
+        checks,
+        forbidden,
+        ...(review === undefined ? {} : { review }),
+        evidence: { harvested: true, missing, checks },
+        at: now(),
+      }))
+      await runEffects(produced)
+      await pump.pump()
+      return { accepted: true, nodeId, events: produced, checks, forbidden, view: sync() }
+    } catch (error) {
+      if (!expected.includes(error?.code)) throw error
+      // The round really did end and really did fail: file the report the lost event
+      // would have carried, so the node blocks for a person instead of waiting forever.
+      try {
+        const produced = commit((snapshot) => core.report(snapshot, {
+          nodeId,
+          taskId: node.taskId,
+          kind: 'failed',
+          evidence: { code: error.code, reason: String(error.message ?? error).slice(0, 500), harvested: true },
+          at: now(),
+        }))
+        await runEffects(produced)
+        await pump.pump()
+      } catch (fallback) {
+        log(`filing the harvested failure of ${nodeId} also failed: ${fallback?.message ?? fallback}`)
+      }
       return { accepted: false, nodeId, code: error.code, message: error.message, ...error.details, checks, forbidden, view: sync() }
     }
   }
@@ -1235,6 +1292,7 @@ export function createEngineAdapter({
       return { events: produced, view: sync() }
     }
     if (action === 'recheck') return recheckNode(String(input.nodeId ?? input.gateId ?? ''))
+    if (action === 'harvest') return harvestNode(String(input.nodeId ?? input.gateId ?? ''))
     if (action === 'retry') return retryBlocked(String(input.nodeId ?? input.gateId ?? ''))
     const gateId = String(input.gateId ?? input.nodeId ?? '')
     if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke'].includes(action)) {

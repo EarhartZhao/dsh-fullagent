@@ -550,14 +550,10 @@ export function activate(state, nodeId) {
 // Re-run the machine gates over a blocked node's existing artifacts, with no new agent
 // turn. On success it closes the node like a report; on failure it throws and writes
 // nothing, so the node stays blocked with its reason.
-export function recheck(state, input = {}) {
-  const nodeId = String(input.nodeId ?? '')
-  const node = state.nodes[nodeId]
-  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
-  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; sign or reject it instead of rechecking.`, { nodeId })
-  if (node.status !== 'blocked' || node.blockedReason !== 'failed') {
-    fail('IllegalTransition', `Node "${nodeId}" is ${node.status}${node.blockedReason === null ? '' : ` (${node.blockedReason})`}; recheck only applies to a node blocked by a failed DoD.`, { nodeId, status: node.status, blockedReason: node.blockedReason })
-  }
+// The shared tail of a human-forced close (recheck / harvest): judge the files on disk
+// with the node's own DoD, then register them and complete the node. Throws before
+// writing anything when a gate fails.
+function closeByMachineGates(state, node, input, { taskId, release }) {
   const checks = normalizeChecks(input.checks ?? input.machine)
   const forbidden = normalizeForbidden(input.forbidden ?? input.forbiddenHits)
   const rawArtifacts = normalizeArtifacts(input.artifacts)
@@ -570,17 +566,46 @@ export function recheck(state, input = {}) {
   for (const [path, sha256] of artifacts) {
     const previous = state.artifacts[path]
     if (previous?.sha256 === sha256) continue
-    if (previous === undefined) events.push(make(EVENT.ARTIFACT_REGISTERED, { nodeId, path, sha256, at: now(input) }))
-    else events.push(...changeArtifact(state, { nodeId, path, sha256, at: now(input) }))
+    if (previous === undefined) events.push(make(EVENT.ARTIFACT_REGISTERED, { nodeId: node.id, path, sha256, at: now(input) }))
+    else events.push(...changeArtifact(state, { nodeId: node.id, path, sha256, at: now(input) }))
   }
   events.push(make(EVENT.NODE_COMPLETED, {
-    nodeId,
+    nodeId: node.id,
+    ...(taskId === undefined ? {} : { taskId }),
     evidence: input.evidence ?? null,
     artifacts: [...artifacts].map(([path, sha256]) => ({ path, sha256 })),
-    release: false,
+    ...(release === undefined ? {} : { release }),
     at: now(input),
   }))
+  return events
+}
+
+export function recheck(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; sign or reject it instead of rechecking.`, { nodeId })
+  if (node.status !== 'blocked' || node.blockedReason !== 'failed') {
+    fail('IllegalTransition', `Node "${nodeId}" is ${node.status}${node.blockedReason === null ? '' : ` (${node.blockedReason})`}; recheck only applies to a node blocked by a failed DoD.`, { nodeId, status: node.status, blockedReason: node.blockedReason })
+  }
+  const events = closeByMachineGates(state, node, input, { release: false })
   return result(tagEvents(events, input.id), { accepted: true, nodeId, rechecked: true })
+}
+
+// Harvest: the node's seat already ended but its completion event never arrived. The
+// adapter has checked the host task is not running; this closes the node from the files
+// on disk exactly as recheck does. A failed gate throws, and the adapter files the
+// failure as the report the lost event would have carried.
+export function harvest(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; sign or reject it instead of harvesting.`, { nodeId })
+  if (node.status !== 'active') {
+    fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; harvest only applies to an active node whose task already ended.`, { nodeId, status: node.status })
+  }
+  const events = closeByMachineGates(state, node, input, { taskId: node.taskId })
+  return result(tagEvents(events, input.id), { accepted: true, nodeId, harvested: true })
 }
 
 // A new attempt for a blocked node: a fresh task id, the old failed task kept as history.
