@@ -28,7 +28,7 @@ const LANGUAGES = {
 }
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
 // The goal panel's buttons that the engine answers when a room is engine-driven.
-const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke', 'recheck', 'retry', 'harvest', 'rework', 'pause', 'resume', 'stop'])
+const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke', 'recheck', 'retry', 'harvest', 'rework', 'answer', 'pause', 'resume', 'stop'])
 // The run-directory and definition checks live on the engine host, so every caller
 // of openEngine gets them, not only this HTTP route.
 
@@ -565,7 +565,10 @@ export function install(rt) {
                 const detail = (result.checks ?? [])
                   .map(check => `${check.id} exit=${check.exitCode}${check.output ? `: ${check.output}` : ''}`)
                   .join('; ')
-                return fail(`The node is still blocked (${result.code ?? 'DoDNotMet'})${detail === '' ? '' : ` — ${detail}`}`, 'bot/refused')
+                // `answer` and other structured refusals carry their own message; a
+                // failed recheck/harvest explains itself with its check results.
+                const message = result.message ?? `The node is still blocked (${result.code ?? 'DoDNotMet'})${detail === '' ? '' : ` — ${detail}`}`
+                return fail(message, result.code ?? 'bot/refused')
               }
               return ok(view())
             } catch (error) {

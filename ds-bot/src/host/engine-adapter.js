@@ -1295,6 +1295,30 @@ export function createEngineAdapter({
     return { accepted: true, nodeId, taskId: produced.taskId, events: produced, view: sync() }
   }
 
+  // Answer a question raised by an agent or an escalated review. It only records the
+  // answer; a stale node that was held by that question becomes activatable, so the
+  // pump runs once afterwards. Refusals are structured, never thrown at the caller.
+  async function answerQuestion(attentionId, answer) {
+    const id = String(attentionId ?? '').trim()
+    const text = String(answer ?? '').trim()
+    if (id === '') return { accepted: false, code: 'bot/refused', message: 'answer needs an attentionId.' }
+    if (text === '') return { accepted: false, code: 'bot/refused', message: 'answer needs a non-empty answer.' }
+    let produced
+    try {
+      produced = commit((snapshot) => core.answerAttention(snapshot, { attentionId: id, answer: text, at: now() }))
+    } catch (error) {
+      if (error?.code === 'IllegalTransition') return { accepted: false, code: 'bot/refused', message: error.message }
+      throw error
+    }
+    if (produced.accepted === false) {
+      return { accepted: false, code: 'bot/refused', message: `Attention "${id}" is already answered.` }
+    }
+    // His own action, not a status the user needs to be told about.
+    log(`attention ${id} answered: ${text}`)
+    await pump.pump()
+    return { accepted: true, attentionId: id, events: produced, view: sync() }
+  }
+
   // User decisions: the gate card signs or rejects, the run pauses or resumes. The
   // gate binds the hashes the card shows; the core compares them with what it
   // registered and refuses a stale signature. Signing itself does not pump — the
@@ -1315,6 +1339,7 @@ export function createEngineAdapter({
     if (action === 'recheck') return recheckNode(String(input.nodeId ?? input.gateId ?? ''))
     if (action === 'harvest') return harvestNode(String(input.nodeId ?? input.gateId ?? ''))
     if (action === 'rework') return reworkNode(String(input.nodeId ?? input.gateId ?? ''), input.note)
+    if (action === 'answer') return answerQuestion(input.attentionId, input.answer)
     if (action === 'retry') return retryBlocked(String(input.nodeId ?? input.gateId ?? ''))
     const gateId = String(input.gateId ?? input.nodeId ?? '')
     if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke'].includes(action)) {
