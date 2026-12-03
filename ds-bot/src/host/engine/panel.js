@@ -26,7 +26,10 @@ const nodesOf = state => (state.nodeOrder ?? []).map(id => state.nodes?.[id]).fi
 
 // A gate waiting for the user is a human block even though its node is 'active' with
 // blockedReason 'running': the gate being open is the reason nothing moves.
-function reasonOf(state, node) {
+// `stalled` is the adapter's live observation that an active node's task stopped making
+// progress; it is not in the journal (the host task state is not the engine's fact),
+// so it arrives as an overlay instead of a blockedReason the fold would have written.
+function reasonOf(state, node, stalled) {
   if (node.status === 'passed') return undefined
   if (node.kind === 'gate') {
     const gate = state.gates?.[node.id]
@@ -39,6 +42,7 @@ function reasonOf(state, node) {
     }
     if (gate?.state === 'signed') return undefined
   }
+  if (node.status === 'active' && stalled?.get?.(node.id) !== undefined) return 'stalled'
   const reason = node.blockedReason ?? null
   if (reason === null || reason === 'running') return undefined
   return reason
@@ -47,7 +51,9 @@ function reasonOf(state, node) {
 // When the wait started, from that node's own record. A snapshot that carries no moment
 // for the node returns null: the panel says "unknown", it never borrows the run's
 // updatedAt or the current time, because a made-up wait would reorder the screen.
-function blockedAtOf(state, node) {
+function blockedAtOf(state, node, stalled) {
+  const since = node.status === 'active' ? stalled?.get?.(node.id) : undefined
+  if (since !== undefined) return since
   const gate = node.kind === 'gate' ? state.gates?.[node.id] : undefined
   return node.blockedAt
     ?? gate?.openedAt
@@ -112,7 +118,7 @@ function rootCauseOf(state, node, byId, staticNodes) {
   return pool[0]
 }
 
-export function panel(state = {}, { now } = {}) {
+export function panel(state = {}, { now, stalled } = {}) {
   const nodes = nodesOf(state)
   const byId = new Map(nodes.map(node => [node.id, node]))
   const staticNodes = state.pipeline?.nodes ?? []
@@ -121,11 +127,11 @@ export function panel(state = {}, { now } = {}) {
 
   const items = []
   for (const node of nodes) {
-    const reason = reasonOf(state, node)
+    const reason = reasonOf(state, node, stalled)
     if (reason === undefined) continue
     const group = blockedGroupOf(reason)
     if (group === null) continue
-    const at = blockedAtOf(state, node)
+    const at = blockedAtOf(state, node, stalled)
     items.push({
       nodeId: node.id,
       reason,

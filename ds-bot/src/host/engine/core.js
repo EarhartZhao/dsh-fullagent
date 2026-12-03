@@ -615,6 +615,35 @@ export function harvest(state, input = {}) {
   return result(tagEvents(events, input.id), { accepted: true, nodeId, harvested: true })
 }
 
+// A node whose host task stopped sending events gets a fresh attempt without a person:
+// the stuck task is recorded lost and the node is activated again. It is the pair a
+// retry emits, without the blocked round trip, because the node never left `active`
+// (the host still calls it running). The adapter decides when this is allowed.
+export function stallRecover(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; it waits for a person, not for a task.`, { nodeId })
+  if (node.status !== 'active') {
+    fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; stall recovery only applies to an active node.`, { nodeId, status: node.status })
+  }
+  const make = nextEvent(state)
+  const events = []
+  const stuck = node.taskId === undefined ? undefined : state.tasks[node.taskId]
+  // `lost` already released its slot; emitting TASK_LOST twice would undercount it.
+  if (stuck !== undefined && stuck.status !== 'lost' && TASK_ACTIVE.has(stuck.status)) {
+    events.push(make(EVENT.TASK_LOST, { taskId: stuck.id, reason: String(input.reason ?? 'stalled'), at: now(input) }))
+  }
+  const attempt = (node.attempt ?? 0) + 1
+  const taskId = `${nodeId}#${attempt}`
+  events.push(make(EVENT.NODE_ACTIVATED, { nodeId, attempt, taskId }))
+  events.push(make(EVENT.TASK_SPAWNED, {
+    taskId, nodeId, owner: node.owner, workersLimit: quotaOf(state).workersPerTask,
+    depth: 1, mode: node.mode ?? 'worker', parentTaskId: null,
+  }))
+  return result(events, { accepted: true, nodeId, taskId, attempt })
+}
+
 // A new attempt for a blocked node: a fresh task id, the old failed task kept as history.
 export function retryNode(state, input = {}) {
   const nodeId = String(input.nodeId ?? '')

@@ -23,6 +23,8 @@ import { createPump } from './pump.js'
 const ACTIVE_TASK = new Set(['queued', 'working', 'blocked'])
 const DONE_TASK = new Set(['reported', 'failed', 'handback', 'lost'])
 const REPORTABLE_TASK = new Set(['queued', 'working', 'blocked'])
+// A task the stall scan watches: it was dispatched and has not reported yet.
+const RUNNING_TASK = new Set(['queued', 'working'])
 const MAX_ACTIVATE_PER_STEP = 1000
 // §10.2: the same dispatch is tried three more times before the node is blocked.
 const DISPATCH_BACKOFF_MS = Object.freeze([30_000, 120_000, 600_000])
@@ -223,6 +225,10 @@ export function createEngineAdapter({
   warn,
   materialize = true,
   gateTimeoutMs = 6 * 60 * 60 * 1000,
+  // A dispatched task that sends no event and changes no file for this long while no
+  // turn runs is treated as hung: the host will never settle it. 0 turns the scan off.
+  stallTimeoutMs = 10 * 60 * 1000,
+  stallScanMs = 60 * 1000,
   setTimer,
   clearTimer,
 } = {}) {
@@ -284,6 +290,10 @@ export function createEngineAdapter({
   // Gate ids whose changed artifacts were already announced in this open epoch, so
   // several changes (or several files) notify once, not once per change.
   const gateChangeNotified = new Set()
+  // Node id -> when the adapter first saw its task hung. This is an observation about
+  // the host, not a fact of the run, so it stays out of the journal (the panel reads it
+  // as an overlay and it clears the moment the node moves).
+  const stalledNodes = new Map()
   // A node works in its own directory under the run directory: the DoD scripts find
   // run.json by walking up from there, and `<runDir>/<nodeId>/meta.json` is where the
   // adapter looks when a task reports.
@@ -355,15 +365,18 @@ export function createEngineAdapter({
 
   function view() {
     const state = journal.state()
+    const stalled = node => node.status === 'active' && stalledNodes.get(node.id) !== undefined
     const nodes = state.nodeOrder.map(id => state.nodes[id]).filter(Boolean).map(node => ({
       id: node.id,
       kind: node.kind,
       owner: node.owner,
       status: node.status,
-      blockedReason: node.blockedReason,
+      // The stall is the adapter's observation, not a journal fact: the panel and the
+      // view report it while it holds and drop it as soon as the node moves.
+      blockedReason: stalled(node) ? 'stalled' : node.blockedReason,
       attempt: node.attempt,
       taskId: node.taskId,
-      group: node.blockedReason === null ? null : core.blockedGroupOf(node.blockedReason),
+      group: stalled(node) ? 'stalled' : (node.blockedReason === null ? null : core.blockedGroupOf(node.blockedReason)),
       artifacts: node.artifacts.map(item => ({ path: item.path, sha256: item.sha256 })),
     }))
     const gates = Object.values(state.gates).map(gate => {
@@ -414,7 +427,7 @@ export function createEngineAdapter({
       gates,
       cards: gates,
       attention,
-      panel: panel(state, { now: now() }),
+      panel: panel(state, { now: now(), stalled: stalledNodes }),
       tasks: Object.values(state.tasks).map(task => ({
         taskId: task.id,
         nodeId: task.nodeId,
@@ -627,6 +640,8 @@ export function createEngineAdapter({
       depth: effect.depth ?? 1,
       mode: effect.mode ?? 'worker',
       at: now(),
+      // The stall scan measures silence from here; a real event moves it forward.
+      lastEventAt: now(),
     })
     dispatching.delete(effect.taskId)
     saveMap()
@@ -786,6 +801,215 @@ export function createEngineAdapter({
     return progressed
   }
 
+  // Newest mtime under a node directory. A shallow, capped walk: this runs on every
+  // scan, and the answer only has to show whether anything moved at all.
+  function latestChangeUnder(workdir) {
+    if (typeof workdir !== 'string' || workdir === '') return 0
+    let latest = 0
+    let seen = 0
+    const walk = (dir, depth) => {
+      if (depth > 6 || seen >= 2000) return
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (seen++ >= 2000) return
+        if (entry.name === '.git' || entry.name === 'node_modules') continue
+        const full = join(dir, entry.name)
+        try {
+          const info = statSync(full)
+          if (info.mtimeMs > latest) latest = info.mtimeMs
+        } catch {
+          continue
+        }
+        if (entry.isDirectory()) walk(full, depth + 1)
+      }
+    }
+    walk(workdir, 0)
+    return latest
+  }
+
+  // A worker's delivery is its own files: meta.json declares them, and a round whose
+  // turn died after writing them has in fact delivered. Anything less is not a report.
+  function workerFilesReady(mapping) {
+    const dir = mapping.workDir ?? runDir
+    let declared
+    try {
+      const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
+      declared = (Array.isArray(meta.artifacts) ? meta.artifacts : [])
+        .map(item => String(item?.path ?? '').trim()).filter(path => path !== '')
+    } catch {
+      return false
+    }
+    return declared.length > 0 && declared.every(path => existsSync(join(dir, path)))
+  }
+
+  function turnInFlight(sessionId) {
+    const live = typeof rt?.live?.get === 'function' ? rt.live.get(sessionId) : undefined
+    return live?.turn !== undefined || live?.retrying === true
+  }
+
+  // The host can end a round without ever sending its completion: a background job that
+  // never exits keeps every settle gate closed, and the node then stays active for ever.
+  // This is the fallback that reads the disk instead of waiting: an event-less, file-less
+  // task with no turn running for `stallTimeoutMs` is hung. Recover from the files when
+  // they already pass, otherwise record the loss the host never reported and dispatch the
+  // node again. It never overrides the manual recheck / retry / harvest entries.
+  async function stallDue() {
+    if (!(stallTimeoutMs > 0)) return false
+    if (journal.state().status !== 'running') return false
+    // Without the live map the host cannot say whether a turn is running; a wrong
+    // stalled verdict would end live work, so the scan stays off.
+    if (typeof rt?.live?.get !== 'function') return false
+    const state = journal.state()
+    const candidates = []
+    let watching = false
+    for (const [taskId, mapping] of dispatched) {
+      const task = state.tasks[taskId]
+      const node = mapping.nodeId === undefined ? undefined : state.nodes?.[mapping.nodeId]
+      if (task === undefined || node === undefined || node.status !== 'active' || !RUNNING_TASK.has(task.status)) {
+        if (mapping.nodeId !== undefined) stalledNodes.delete(mapping.nodeId)
+        continue
+      }
+      if (turnInFlight(mapping.sessionId)) {
+        stalledNodes.delete(mapping.nodeId)
+        continue
+      }
+      // A person's pending approval or question is a wait, not a hang.
+      if (rt.waitsForApproval?.(mapping.sessionId) === true) {
+        stalledNodes.delete(mapping.nodeId)
+        continue
+      }
+      const attentionOpen = Object.values(state.attention ?? {})
+        .some(item => item.answered === null && item.nodeId === mapping.nodeId)
+      if (attentionOpen) {
+        stalledNodes.delete(mapping.nodeId)
+        continue
+      }
+      // A manager waiting for its workers is legitimately quiet: they are watched instead.
+      const children = Object.values(state.tasks)
+        .filter(child => child.parentTaskId === taskId && ['queued', 'working', 'lost'].includes(child.status))
+      if (children.length > 0) continue
+      watching = true
+      const lastEvent = Math.max(mapping.lastEventAt ?? 0, mapping.at ?? 0, task.updatedAt ?? 0)
+      // The cheap half first: a task that reported an event recently cannot be hung, so
+      // the directory walk only runs for the ones that are already silent.
+      if (now() - lastEvent < stallTimeoutMs) continue
+      const lastFile = Math.max(latestChangeUnder(mapping.workDir), mapping.at ?? 0)
+      if (now() - lastFile < stallTimeoutMs) continue
+      candidates.push({ taskId, mapping, idleMs: now() - lastEvent })
+    }
+    // Nothing dispatched is running: no scan to schedule, and no timer that a host
+    // without work would otherwise keep re-arming.
+    if (!watching) return false
+    // One scan per `stallScanMs`; `arm` keeps the earliest deadline, so this never
+    // pushes a gate deadline back.
+    pump.arm(now() + stallScanMs)
+    let progressed = false
+    for (const candidate of candidates) {
+      const nodeId = candidate.mapping.nodeId
+      const since = stalledNodes.get(nodeId)
+      if (since === undefined) {
+        // First sighting: mark it so the panel says "超时无进展" and act on the next
+        // scan. That one scan of grace also keeps a slow file write from being taken
+        // for a hang.
+        stalledNodes.set(nodeId, now())
+        const minutes = Math.max(1, Math.round(candidate.idleMs / 60_000))
+        log(`node ${nodeId} looks stalled: ${candidate.taskId} silent for ${minutes} minutes`)
+        notifyUser(`节点 ${nodeId} 已经 ${minutes} 分钟没有事件、没有文件变化，也没有在跑的回合；下一次检查若仍未恢复，就按磁盘产物收成或重派。`)
+        sync()
+        await persist()
+        continue
+      }
+      // Act one scan after the marker, not on the very next wake: the panel shows the
+      // stall for a full interval before anything is ended.
+      if (now() - since < Math.max(1, stallScanMs)) continue
+      if (await recoverStalled(candidate)) progressed = true
+    }
+    return progressed
+  }
+
+  async function recoverStalled({ taskId, mapping, idleMs }) {
+    const state = journal.state()
+    const task = state.tasks[taskId]
+    const node = mapping.nodeId === undefined ? undefined : state.nodes?.[mapping.nodeId]
+    if (task === undefined || node === undefined || node.status !== 'active' || !RUNNING_TASK.has(task.status)) {
+      if (mapping.nodeId !== undefined) stalledNodes.delete(mapping.nodeId)
+      return false
+    }
+    const minutes = Math.max(1, Math.round(idleMs / 60_000))
+    const reason = `${minutes} minutes without an event, a file change or a running turn`
+    const worker = task.parentTaskId !== null && task.parentTaskId !== undefined
+    if (worker) {
+      // A worker has no node of its own: deliver or rebuild it, then clear the marker
+      // its stall put on the parent node.
+      if (workerFilesReady(mapping)) {
+        stalledNodes.delete(node.id)
+        await reportTask(mapping, { summary: `the worker wrote its files but never reported; recovered from the disk after ${minutes} minutes without progress` })
+        return true
+      }
+      stalledNodes.delete(node.id)
+      commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason: `stalled: ${reason}`, at: now() }])
+      await rebuildLostTask(taskId)
+      await stopHostTask(mapping, 'stalled: worker rebuilt')
+      log(`rebuilt stalled worker ${taskId} of ${task.parentTaskId}`)
+      return true
+    }
+    log(`task ${taskId} of node ${node.id} is hung: ${reason}; judging the files`)
+    const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
+    let failure
+    try {
+      const { artifacts, checks, forbidden, review } = judgeNode(node)
+      const produced = commit((snapshot) => core.harvest(snapshot, {
+        nodeId: node.id,
+        artifacts,
+        checks,
+        forbidden,
+        ...(review === undefined ? {} : { review }),
+        evidence: { harvested: true, stalled: reason, checks },
+        at: now(),
+      }))
+      stalledNodes.delete(node.id)
+      await runEffects(produced)
+      notifyUser(`节点 ${node.id} 卡住了 ${minutes} 分钟没有进展：磁盘产物已通过 DoD，按收成继续。`)
+      log(`harvested stalled node ${node.id} (task ${taskId})`)
+      await stopHostTask(mapping, 'stalled: harvested from the files')
+      return true
+    } catch (error) {
+      // Only a judgement of the files means "the work is not done". A bug in the engine
+      // must still surface instead of silently redispatching the node.
+      if (error?.code !== undefined && !expected.includes(error.code)) throw error
+      failure = error
+      log(`stalled node ${node.id} does not pass on the disk: ${error?.code ?? ''} ${error?.message ?? error}`)
+    }
+    const produced = commit((snapshot) => core.stallRecover(snapshot, {
+      nodeId: node.id,
+      reason: `stalled: ${reason}`,
+      at: now(),
+    }))
+    stalledNodes.delete(node.id)
+    await runEffects(produced)
+    notifyUser(`节点 ${node.id} 卡住了 ${minutes} 分钟没有进展，磁盘产物不过判（${failure?.code ?? 'unreadable'}），已重派第 ${produced.attempt} 次。`)
+    log(`redispatched stalled node ${node.id} as attempt ${produced.attempt}`)
+    await stopHostTask(mapping, 'stalled: no progress, node redispatched')
+    return true
+  }
+
+  // The hung host task would otherwise keep its job and its tokens: stop it once the new
+  // seat exists. Its late events are dropped by `retired` in `mappingOf`.
+  async function stopHostTask(mapping, reason) {
+    if (typeof rt?.stopTask !== 'function') return
+    if (mapping.botId === undefined || mapping.rtTaskId === undefined) return
+    try {
+      await rt.stopTask(mapping.botId, mapping.rtTaskId, reason)
+    } catch (error) {
+      log(`stopping hung host task ${mapping.rtTaskId} failed: ${error?.message ?? error}`)
+    }
+  }
+
   async function runEffects(events) {
     const fx = core.effects(events)
     for (const effect of fx.dispatch) {
@@ -819,6 +1043,7 @@ export function createEngineAdapter({
     const state = journal.state()
     if (state.status !== 'running') return false
     if (await retryDue()) return true
+    if (await stallDue()) return true
     const reopened = core.verifyBindings(state)
     if (reopened.length > 0) {
       commit(() => reopened)
@@ -1131,6 +1356,14 @@ export function createEngineAdapter({
     if (mapping === undefined) return { handled: false }
     const node = nodeOf(mapping.nodeId)
     if (node === undefined) return { handled: false }
+    // Any event for this task means the host is alive; restart its stall clock and stop
+    // showing the node as stalled.
+    const record = dispatched.get(mapping.taskId)
+    if (record !== undefined) {
+      record.lastEventAt = now()
+      saveMap()
+    }
+    stalledNodes.delete(mapping.nodeId)
     // Hash first: a passed node may still be re-reporting a changed artifact, and that
     // must reopen a signed gate even though no node transition happens.
     await detectChanges(node)

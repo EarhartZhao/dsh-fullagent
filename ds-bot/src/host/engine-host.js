@@ -73,6 +73,10 @@ export function install(rt) {
       // No default here: the adapter's own default (6h) is the documented one, and
       // passing 0 would silently turn the gate reminder off in every real host.
       ...(options.gateTimeoutMs === undefined ? {} : { gateTimeoutMs: options.gateTimeoutMs }),
+      // Same rule for the stall scan: its default (10 min) is the documented one, and a
+      // 0 would turn the automatic recovery off in every real host.
+      ...(options.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: options.stallTimeoutMs }),
+      ...(options.stallScanMs === undefined ? {} : { stallScanMs: options.stallScanMs }),
     })
   }
 
