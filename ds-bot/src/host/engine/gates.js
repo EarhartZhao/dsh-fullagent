@@ -31,15 +31,30 @@ const nodesOf = state => staticNodes(state)
 // A rejected target reopens the blamed node and stales everything below it. The target
 // itself is stale, not active: it becomes ready again on the next pump and gets a fresh
 // task, so a rejection never silently resumes old work.
-function staleDownstream(state, target, reason) {
+// A node going stale invalidates the questions hanging on it: the person no longer
+// has that decision to make. The answer is recorded as an event, so a replay reaches
+// the same state, and `note` (a rework reason) rides on the target's own event.
+export function staleEvents(state, ids, target, reason, note) {
   const events = []
-  const ids = [target, ...descendantsOf(nodesOf(state), target)]
   for (const id of ids) {
     const node = state.nodes[id]
     if (node === undefined) continue
-    events.push(event(EVENT.NODE_STALE, { nodeId: id, reason, target }))
+    events.push(event(EVENT.NODE_STALE, {
+      nodeId: id,
+      reason,
+      target,
+      ...(note !== undefined && note !== '' && id === target ? { note } : {}),
+    }))
+    for (const item of Object.values(state.attention ?? {})) {
+      if (item.nodeId !== id || item.answered !== null) continue
+      events.push(event(EVENT.ATTENTION_ANSWERED, { attentionId: item.id, answer: 'stale' }))
+    }
   }
   return events
+}
+
+function staleDownstream(state, target, reason) {
+  return staleEvents(state, [target, ...descendantsOf(nodesOf(state), target)], target, reason)
 }
 
 function closeGate(nodeId, note, bound) {

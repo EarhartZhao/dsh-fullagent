@@ -4,7 +4,7 @@
 import { EVENT, event, fail, result } from './events.js'
 import { descendantsOf, parse } from './graph.js'
 import { BLOCKED_REASONS, checkActivation, quotaOf } from './quota.js'
-import { changeArtifact } from './gates.js'
+import { changeArtifact, staleEvents } from './gates.js'
 
 export { parse } from './graph.js'
 export { sign, changeArtifact, registerArtifact, verifyBindings } from './gates.js'
@@ -433,7 +433,9 @@ export function apply(state, entry) {
         item.answeredAt = at
       }
       const node = item === undefined ? undefined : state.nodes[item.nodeId]
-      if (node !== undefined) node.blockedReason = 'running'
+      // Clears the wait only for a node that is still in play. A staled or blocked
+      // node keeps its own reason: this answer did not put it back to running.
+      if (node !== undefined && node.status === 'active') node.blockedReason = 'running'
       break
     }
     case EVENT.USER_MESSAGE: {
@@ -654,21 +656,10 @@ export function rework(state, input = {}) {
     const runtime = state.nodes[review.id]
     if (runtime?.status === 'changes_requested') staleIds.add(review.id)
   }
-  const events = []
-  for (const id of staleIds) {
-    events.push(make(EVENT.NODE_STALE, {
-      nodeId: id,
-      reason: 'rework requested',
-      target: nodeId,
-      ...(id === nodeId && note !== '' ? { note } : {}),
-      at: now(input),
-    }))
-  }
-  // A person already answered the question by asking for this rework.
-  for (const item of Object.values(state.attention ?? {})) {
-    if (item.nodeId !== nodeId || item.answered !== null) continue
-    events.push(make(EVENT.ATTENTION_ANSWERED, { attentionId: item.id, answer: 'rework', at: now(input) }))
-  }
+  // One rule closes every question the staling invalidates, on this node and on the
+  // reviews it sends back; rework does not answer attention separately.
+  const events = staleEvents(state, [...staleIds], nodeId, 'rework requested', note)
+  for (const entry of events) if (entry.at === undefined) entry.at = now(input)
   const attempt = (node.attempt ?? 0) + 1
   const taskId = `${nodeId}#${attempt}`
   events.push(make(EVENT.NODE_ACTIVATED, { nodeId, attempt, taskId }))
