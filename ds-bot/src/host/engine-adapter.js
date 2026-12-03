@@ -294,6 +294,20 @@ export function createEngineAdapter({
   // the host, not a fact of the run, so it stays out of the journal (the panel reads it
   // as an overlay and it clears the moment the node moves).
   const stalledNodes = new Map()
+  // Node ids already announced for the current stall episode: one log and one notice per
+  // episode, however many scans look at the same hung task.
+  const stallWarned = new Set()
+  // Did this process ever dispatch a task of this run, or receive one of its task events?
+  // A run recovered from tasks.json alone is a room from an earlier life: nothing here
+  // drives it, so the stall scan must leave it alone instead of "recovering" dead runs.
+  let active = false
+
+  function clearStall(nodeId) {
+    if (nodeId === undefined) return
+    stalledNodes.delete(nodeId)
+    stallWarned.delete(nodeId)
+  }
+
   // A node works in its own directory under the run directory: the DoD scripts find
   // run.json by walking up from there, and `<runDir>/<nodeId>/meta.json` is where the
   // adapter looks when a task reports.
@@ -644,6 +658,7 @@ export function createEngineAdapter({
       lastEventAt: now(),
     })
     dispatching.delete(effect.taskId)
+    active = true
     saveMap()
     // Only a manager can spawn workers, so only a manager session gets the tools: a
     // worker seeing worker_spawn would be an invitation the core would refuse anyway.
@@ -860,6 +875,9 @@ export function createEngineAdapter({
   // node again. It never overrides the manual recheck / retry / harvest entries.
   async function stallDue() {
     if (!(stallTimeoutMs > 0)) return false
+    // Only a run this process really drives can be watched: a run merely replayed from
+    // tasks.json has no task here to be hung.
+    if (!active) return false
     if (journal.state().status !== 'running') return false
     // Without the live map the host cannot say whether a turn is running; a wrong
     // stalled verdict would end live work, so the scan stays off.
@@ -871,22 +889,22 @@ export function createEngineAdapter({
       const task = state.tasks[taskId]
       const node = mapping.nodeId === undefined ? undefined : state.nodes?.[mapping.nodeId]
       if (task === undefined || node === undefined || node.status !== 'active' || !RUNNING_TASK.has(task.status)) {
-        if (mapping.nodeId !== undefined) stalledNodes.delete(mapping.nodeId)
+        clearStall(mapping.nodeId)
         continue
       }
       if (turnInFlight(mapping.sessionId)) {
-        stalledNodes.delete(mapping.nodeId)
+        clearStall(mapping.nodeId)
         continue
       }
       // A person's pending approval or question is a wait, not a hang.
       if (rt.waitsForApproval?.(mapping.sessionId) === true) {
-        stalledNodes.delete(mapping.nodeId)
+        clearStall(mapping.nodeId)
         continue
       }
       const attentionOpen = Object.values(state.attention ?? {})
         .some(item => item.answered === null && item.nodeId === mapping.nodeId)
       if (attentionOpen) {
-        stalledNodes.delete(mapping.nodeId)
+        clearStall(mapping.nodeId)
         continue
       }
       // A manager waiting for its workers is legitimately quiet: they are watched instead.
@@ -917,11 +935,14 @@ export function createEngineAdapter({
         // scan. That one scan of grace also keeps a slow file write from being taken
         // for a hang.
         stalledNodes.set(nodeId, now())
-        const minutes = Math.max(1, Math.round(candidate.idleMs / 60_000))
-        log(`node ${nodeId} looks stalled: ${candidate.taskId} silent for ${minutes} minutes`)
-        notifyUser(`节点 ${nodeId} 已经 ${minutes} 分钟没有事件、没有文件变化，也没有在跑的回合；下一次检查若仍未恢复，就按磁盘产物收成或重派。`)
-        sync()
-        await persist()
+        if (!stallWarned.has(nodeId)) {
+          stallWarned.add(nodeId)
+          const minutes = Math.max(1, Math.round(candidate.idleMs / 60_000))
+          log(`node ${nodeId} looks stalled: ${candidate.taskId} silent for ${minutes} minutes`)
+          notifyUser(`节点 ${nodeId} 已经 ${minutes} 分钟没有事件、没有文件变化，也没有在跑的回合；下一次检查若仍未恢复，就按磁盘产物收成或重派。`)
+          sync()
+          await persist()
+        }
         continue
       }
       // Act one scan after the marker, not on the very next wake: the panel shows the
@@ -937,7 +958,7 @@ export function createEngineAdapter({
     const task = state.tasks[taskId]
     const node = mapping.nodeId === undefined ? undefined : state.nodes?.[mapping.nodeId]
     if (task === undefined || node === undefined || node.status !== 'active' || !RUNNING_TASK.has(task.status)) {
-      if (mapping.nodeId !== undefined) stalledNodes.delete(mapping.nodeId)
+      clearStall(mapping.nodeId)
       return false
     }
     const minutes = Math.max(1, Math.round(idleMs / 60_000))
@@ -947,11 +968,11 @@ export function createEngineAdapter({
       // A worker has no node of its own: deliver or rebuild it, then clear the marker
       // its stall put on the parent node.
       if (workerFilesReady(mapping)) {
-        stalledNodes.delete(node.id)
+        clearStall(node.id)
         await reportTask(mapping, { summary: `the worker wrote its files but never reported; recovered from the disk after ${minutes} minutes without progress` })
         return true
       }
-      stalledNodes.delete(node.id)
+      clearStall(node.id)
       commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason: `stalled: ${reason}`, at: now() }])
       await rebuildLostTask(taskId)
       await stopHostTask(mapping, 'stalled: worker rebuilt')
@@ -972,7 +993,7 @@ export function createEngineAdapter({
         evidence: { harvested: true, stalled: reason, checks },
         at: now(),
       }))
-      stalledNodes.delete(node.id)
+      clearStall(node.id)
       await runEffects(produced)
       notifyUser(`节点 ${node.id} 卡住了 ${minutes} 分钟没有进展：磁盘产物已通过 DoD，按收成继续。`)
       log(`harvested stalled node ${node.id} (task ${taskId})`)
@@ -990,7 +1011,7 @@ export function createEngineAdapter({
       reason: `stalled: ${reason}`,
       at: now(),
     }))
-    stalledNodes.delete(node.id)
+    clearStall(node.id)
     await runEffects(produced)
     notifyUser(`节点 ${node.id} 卡住了 ${minutes} 分钟没有进展，磁盘产物不过判（${failure?.code ?? 'unreadable'}），已重派第 ${produced.attempt} 次。`)
     log(`redispatched stalled node ${node.id} as attempt ${produced.attempt}`)
@@ -1354,6 +1375,8 @@ export function createEngineAdapter({
     if (!['task.completed', 'task.failed', 'task.interrupted', 'task.stopped'].includes(type)) return { handled: false }
     const mapping = mappingOf(event)
     if (mapping === undefined) return { handled: false }
+    // The run is alive in this process from the first event on.
+    active = true
     const node = nodeOf(mapping.nodeId)
     if (node === undefined) return { handled: false }
     // Any event for this task means the host is alive; restart its stall clock and stop
@@ -1363,7 +1386,7 @@ export function createEngineAdapter({
       record.lastEventAt = now()
       saveMap()
     }
-    stalledNodes.delete(mapping.nodeId)
+    clearStall(mapping.nodeId)
     // Hash first: a passed node may still be re-reporting a changed artifact, and that
     // must reopen a signed gate even though no node transition happens.
     await detectChanges(node)
