@@ -150,14 +150,20 @@ function renderBrief({ pipeline, state, node, workDir, artifacts }) {
   if (node.kind !== 'gate' && typeof state.brief === 'string' && state.brief.trim() !== '') {
     lines.push("The user's request, verbatim:", '', state.brief, '', 'Everything below serves that request.')
   }
-  // A rework round carries the gate decision that sent it back. Keyed on the runtime
-  // attempt, not on the node alone: a later activation for another reason must not
-  // look like the same rejection.
+  // A redone round says why it is redone: a person asked for rework, or a gate sent it
+  // back. Keyed on the runtime attempt, not the node alone, so a later activation for
+  // another reason does not carry an old decision.
   const runtime = state.nodes?.[node.id]
+  const rework = runtime?.lastRework
   const rejection = runtime?.lastRejection
-  // Only the round that immediately follows the rejection is the rework round; a later
-  // activation for another reason must not carry the old decision.
-  if (rejection !== undefined && rejection !== null && (runtime?.attempt ?? 0) === (rejection.attempt ?? 0) + 1) {
+  const attempt = runtime?.attempt ?? 0
+  if (rework !== undefined && rework !== null && attempt === (rework.attempt ?? 0) + 1) {
+    const note = String(rework.note ?? '').trim()
+    lines.push(
+      `This is rework attempt ${attempt} requested by the user${note === '' ? '' : `: ${note}`}${/[.。!！?？]$/.test(note) ? '' : '.'} Redo this node; the previous result is no longer final.`,
+      '',
+    )
+  } else if (rejection !== undefined && rejection !== null && attempt === (rejection.attempt ?? 0) + 1) {
     const note = String(rejection.note ?? '').trim()
     const sentence = note === ''
       ? `Previous attempt was rejected at gate ${rejection.gateId}: ${rejection.reasonCode ?? 'rejected'}.`
@@ -1274,6 +1280,21 @@ export function createEngineAdapter({
     return { accepted: true, nodeId, taskId: produced.taskId, events: produced, view: sync() }
   }
 
+  // Reopen a node a person asked to redo: it and everything under it go stale, a new
+  // attempt starts at once, and the panel is told once how much was invalidated.
+  async function reworkNode(nodeId, note) {
+    const node = journal.state().nodes?.[nodeId]
+    if (node === undefined) throw Object.assign(new Error(`Unknown node "${nodeId}".`), { code: 'bot/invalid' })
+    if (node.kind === 'gate') throw Object.assign(new Error(`"${nodeId}" is a gate; revoke its signature instead of reopening it.`), { code: 'IllegalTransition' })
+    if (node.status !== 'passed') throw Object.assign(new Error(`Node "${nodeId}" is ${node.status}; rework reopens a node that already passed.`), { code: 'IllegalTransition' })
+    const produced = commit((snapshot) => core.rework(snapshot, { nodeId, note, at: now() }))
+    await runEffects(produced)
+    await pump.pump()
+    const staleCount = produced.staleCount ?? produced.filter(entry => entry.kind === EVENT.NODE_STALE).length
+    notifyUser(`节点 ${nodeId} 已重开返工${String(note ?? '').trim() === '' ? '' : `：${String(note).trim()}`}，${staleCount} 个节点已作废。`)
+    return { accepted: true, nodeId, taskId: produced.taskId, events: produced, view: sync() }
+  }
+
   // User decisions: the gate card signs or rejects, the run pauses or resumes. The
   // gate binds the hashes the card shows; the core compares them with what it
   // registered and refuses a stale signature. Signing itself does not pump — the
@@ -1293,6 +1314,7 @@ export function createEngineAdapter({
     }
     if (action === 'recheck') return recheckNode(String(input.nodeId ?? input.gateId ?? ''))
     if (action === 'harvest') return harvestNode(String(input.nodeId ?? input.gateId ?? ''))
+    if (action === 'rework') return reworkNode(String(input.nodeId ?? input.gateId ?? ''), input.note)
     if (action === 'retry') return retryBlocked(String(input.nodeId ?? input.gateId ?? ''))
     const gateId = String(input.gateId ?? input.nodeId ?? '')
     if (!['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke'].includes(action)) {

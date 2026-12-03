@@ -2,7 +2,7 @@
 // the sessions. Every action takes a snapshot and returns the events that follow from
 // it; `snapshot(events)` replays the same log to the same state.
 import { EVENT, event, fail, result } from './events.js'
-import { parse } from './graph.js'
+import { descendantsOf, parse } from './graph.js'
 import { BLOCKED_REASONS, checkActivation, quotaOf } from './quota.js'
 import { changeArtifact } from './gates.js'
 
@@ -237,6 +237,11 @@ export function apply(state, entry) {
       node.status = 'stale'
       node.blockedReason = 'upstream'
       node.staleReason = entry.reason ?? null
+      // Only the node the user reopened records the request; descendants just went
+      // stale because of it. The next dispatch reads this to say why it is redone.
+      if (entry.reason === 'rework requested' && entry.nodeId === entry.target) {
+        node.lastRework = { note: entry.note ?? '', attempt: node.attempt ?? 0, at }
+      }
       if (at !== undefined) node.blockedAt = at
       if (node.kind === 'gate') {
         const gate = state.gates[entry.nodeId]
@@ -625,6 +630,53 @@ export function retryNode(state, input = {}) {
       depth: 1, mode: node.mode ?? 'worker', parentTaskId: null,
     }),
   ], { accepted: true, nodeId, taskId, attempt })
+}
+
+// Reopen a node a person wants redone: the node and everything under it go stale, the
+// next attempt is activated at once, and reviews waiting on this node are sent back so
+// they rerun once it passes again. A gate is not reopened this way (revoke covers it).
+export function rework(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  if (node.kind === 'gate') fail('IllegalTransition', `"${nodeId}" is a gate; revoke its signature instead of reopening it.`, { nodeId })
+  if (node.status !== 'passed') {
+    fail('IllegalTransition', `Node "${nodeId}" is ${node.status}; rework reopens a node that already passed.`, { nodeId, status: node.status })
+  }
+  const make = nextEvent(state)
+  const note = String(input.note ?? '').trim()
+  const order = state.pipeline?.nodes ?? []
+  const staleIds = new Set([nodeId, ...descendantsOf(order, nodeId)])
+  // Reviews waiting on this node are consequences of the same rework, even when they
+  // are not downstream through `needs` alone.
+  for (const review of order) {
+    if (review.kind !== 'review' || review.reviewOf !== nodeId) continue
+    const runtime = state.nodes[review.id]
+    if (runtime?.status === 'changes_requested') staleIds.add(review.id)
+  }
+  const events = []
+  for (const id of staleIds) {
+    events.push(make(EVENT.NODE_STALE, {
+      nodeId: id,
+      reason: 'rework requested',
+      target: nodeId,
+      ...(id === nodeId && note !== '' ? { note } : {}),
+      at: now(input),
+    }))
+  }
+  // A person already answered the question by asking for this rework.
+  for (const item of Object.values(state.attention ?? {})) {
+    if (item.nodeId !== nodeId || item.answered !== null) continue
+    events.push(make(EVENT.ATTENTION_ANSWERED, { attentionId: item.id, answer: 'rework', at: now(input) }))
+  }
+  const attempt = (node.attempt ?? 0) + 1
+  const taskId = `${nodeId}#${attempt}`
+  events.push(make(EVENT.NODE_ACTIVATED, { nodeId, attempt, taskId }))
+  events.push(make(EVENT.TASK_SPAWNED, {
+    taskId, nodeId, owner: node.owner, workersLimit: quotaOf(state).workersPerTask,
+    depth: 1, mode: node.mode ?? 'worker', parentTaskId: null,
+  }))
+  return result(tagEvents(events, input.id), { accepted: true, nodeId, taskId, attempt, staleCount: staleIds.size })
 }
 
 // A manager task asks the engine for a worker. The engine owns the id and the quota;

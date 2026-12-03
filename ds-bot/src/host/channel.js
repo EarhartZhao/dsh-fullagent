@@ -28,7 +28,7 @@ const LANGUAGES = {
 }
 const RUN_STATS = ['sessionStats', 'tokenUsage', 'contextPressure']
 // The goal panel's buttons that the engine answers when a room is engine-driven.
-const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke', 'recheck', 'retry', 'harvest', 'pause', 'resume', 'stop'])
+const ENGINE_CONTROL_ACTIONS = new Set(['sign', 'approve', 'gate-sign', 'reject', 'gate-reject', 'revoke', 'gate-revoke', 'recheck', 'retry', 'harvest', 'rework', 'pause', 'resume', 'stop'])
 // The run-directory and definition checks live on the engine host, so every caller
 // of openEngine gets them, not only this HTTP route.
 
