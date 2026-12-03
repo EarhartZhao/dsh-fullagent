@@ -1189,6 +1189,18 @@ export function install(rt) {
     interceptForegroundUserMessage(agent, message)
   })
 
+  // Settling a finished turn is not one decision but a chain of waits: while any of
+  // them still holds, no `task.completed` is emitted and the engine node stays active
+  // for ever. This only writes which wait it was to the host log, so a stuck run can
+  // be read instead of guessed at; the decisions themselves are untouched.
+  const noteUnsettled = (task, gate, detail) => {
+    try {
+      ctx.logger.info('ds-bot: task %s not settled: %s%s', task.id, gate, detail === undefined ? '' : ` (${detail})`)
+    } catch {
+      // logging must never change the settle decision
+    }
+  }
+
   // Strict turn/end state machine guard + in-place queue edit (`inbox.replace`) tagging.
   ctx.on('session/event', (session, event) => {
     if (event?.type === 'agent/inbox/spliced') {
@@ -1208,10 +1220,16 @@ export function install(rt) {
 
     const reason = event.data?.reason
     // 1. Host shutdown (`disposed`) or steer cut: keep task active.
-    if (reason?.kind === 'aborted' && (reason.reason?.kind === 'disposed' || (reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT))) return
+    if (reason?.kind === 'aborted' && (reason.reason?.kind === 'disposed' || (reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT))) {
+      noteUnsettled(task, 'turn aborted by host shutdown or steer cut', `abort=${reason.reason?.kind ?? '?'}`)
+      return
+    }
     // 2. Context rollover / part switch: old segment yields to the new segment.
     const liveEntry = rt.live.get(id)
-    if (rt.isSwitchingPart?.(id) || liveEntry?.switched === true || liveEntry?.lastSwitched === true || reason?.kind === 'blocked') return
+    if (rt.isSwitchingPart?.(id) || liveEntry?.switched === true || liveEntry?.lastSwitched === true || reason?.kind === 'blocked') {
+      noteUnsettled(task, 'context part switch or blocked turn', `switching=${rt.isSwitchingPart?.(id) === true} switched=${liveEntry?.switched === true} lastSwitched=${liveEntry?.lastSwitched === true} reason=${reason?.kind ?? '?'}`)
+      return
+    }
 
     const failure = reason?.kind === 'error' ? turnFailure(reason.error) : undefined
     const said = lastReplyOf(session, task.workDir)
@@ -1220,7 +1238,10 @@ export function install(rt) {
   })
 
   async function handleTurnEnd(bot, task, reason, failure, said) {
-    if (!isActiveTask(task) || settling.has(task.id)) return
+    if (!isActiveTask(task) || settling.has(task.id)) {
+      noteUnsettled(task, 'task already terminal or settling', `status=${task.status} settling=${settling.has(task.id)}`)
+      return
+    }
     // 3. Turn cancelled externally (not disposed, not already stopped).
     if (reason?.kind === 'aborted') {
       await settleTask(bot, task, 'stopped', { error: reason.reason?.reason ?? reason.reason?.kind ?? 'cancelled', notifyForeground: true })
@@ -1233,13 +1254,24 @@ export function install(rt) {
       return
     }
     // 5. Ignore part-switch handoff acknowledgment turns, or a new turn / follow-up / retry already in flight.
-    if (said === HANDOFF_ACK || delivering.has(task.id)) return
+    if (said === HANDOFF_ACK || delivering.has(task.id)) {
+      noteUnsettled(task, 'handoff acknowledgement or reply delivery in flight', `ack=${said === HANDOFF_ACK} delivering=${delivering.has(task.id)}`)
+      return
+    }
     const currentLive = rt.live.get(task.sessionId)
-    if (currentLive?.turn !== undefined || currentLive?.retrying === true) return
+    if (currentLive?.turn !== undefined || currentLive?.retrying === true) {
+      noteUnsettled(task, 'a turn or a retry is still in flight', `turn=${currentLive?.turn !== undefined} retrying=${currentLive?.retrying === true}`)
+      return
+    }
     // 6. Still waiting on background shell jobs inside this task.
-    if ((rt.runningJobs?.(task.sessionId)?.length ?? 0) > 0) return
+    const jobs = rt.runningJobs?.(task.sessionId) ?? []
+    if (jobs.length > 0) {
+      noteUnsettled(task, 'background shell jobs still running', `jobs=[${jobs.map(job => job?.id ?? job ?? '?').join(',')}]`)
+      return
+    }
     // 7. Still waiting on an approval card.
     if (rt.waitsForApproval?.(task.sessionId)) {
+      noteUnsettled(task, 'an approval card is pending', 'approval=pending')
       if (task.status !== 'waiting_approval') {
         task.status = 'waiting_approval'
         task.updatedAt = Date.now()
@@ -1249,6 +1281,12 @@ export function install(rt) {
     }
     // 8. Still waiting on outgoing Bot-to-Bot / group report-back works.
     if (hasOpenOutgoingWorks(bot, task)) {
+      const openWorks = Object.values(state.works ?? {}).filter((work) => {
+        if (work?.from !== bot.id || work.fromPart === undefined) return false
+        const thread = threadOfPart(bot, work.fromPart)
+        return thread?.thread === 'task' && thread.taskId === task.id
+      })
+      noteUnsettled(task, 'outgoing Bot-to-Bot or group works still open', `works=[${openWorks.map(work => work.id ?? '?').join(',')}]`)
       if (task.status !== 'waiting_work') {
         task.status = 'waiting_work'
         task.updatedAt = Date.now()
