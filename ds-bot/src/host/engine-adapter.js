@@ -2354,6 +2354,11 @@ export function createEngineAdapter({
 
   // A lost worker is rebuilt through the same task id: generation+1, then dispatched
   // again. Rebuilding must not create a second engine task for the same work.
+  // A lost task is rebuilt under the same id, and a worker's host seat is handed straight
+  // to the new session: TASK_LOST and TASK_REBUILT are committed in one synchronous step
+  // and the pump never runs between them, so no `release`/`acquire` happens here. That is
+  // deliberate — a released seat could be taken by another run in the gap, and the same
+  // worker would then queue behind work that arrived later.
   async function rebuildLostTask(taskId) {
     const state = journal.state()
     const task = state.tasks[taskId]
