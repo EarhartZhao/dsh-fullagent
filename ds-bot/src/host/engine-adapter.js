@@ -225,6 +225,10 @@ export function createEngineAdapter({
   dir,
   root,
   toolsDir,
+  // The task line this run is and the main agent that built it. Both are optional: a run
+  // started without them is its own line (`line = runId`) and has no owner.
+  line,
+  ownerBot,
   journal: givenJournal,
   now = () => Date.now(),
   runId = () => `run-${now()}`,
@@ -446,6 +450,10 @@ export function createEngineAdapter({
     const count = status => nodes.filter(node => node.status === status).length
     return {
       runId: state.runId,
+      // A run is one task line, built by one main agent. An old journal reads as its own
+      // line with no owner, which is what the overview then shows.
+      line: state.line ?? state.runId ?? null,
+      ownerBot: state.ownerBot ?? null,
       pipeline: state.pipeline?.pipeline ?? null,
       policyVersion: state.policyVersion,
       status: state.status,
@@ -1112,6 +1120,30 @@ export function createEngineAdapter({
   // behaves as before: one run, its own limit.
   const gateKey = () => String(room?.id ?? journal.state()?.runId ?? 'run')
 
+  // The task line this run belongs to. A journal from before P1 has no `line`; the fold
+  // already reads it as the run id, so this is the same value by another name.
+  const lineOf = () => {
+    const state = journal.state()
+    return String(state?.line ?? state?.runId ?? gateKey())
+  }
+
+  // The line slot is taken before any node asks for a seat: a host runs a few lines at
+  // once, and a line that has no slot must not put its nodes in the node queue (that
+  // would hold seats while being invisible as a line). Without the host line counter (a
+  // seam harness) the engine behaves as before: one run, no line limit.
+  function acquireLineSlot(state) {
+    const gate = rt?.engineGate
+    if (gate === undefined || typeof gate.acquireLine !== 'function') return undefined
+    const since = Number.isFinite(state?.startedAt) ? state.startedAt : now()
+    return gate.acquireLine(lineOf(), since)
+  }
+
+  function releaseLineSlot() {
+    const gate = rt?.engineGate
+    if (gate === undefined || typeof gate.releaseLine !== 'function') return false
+    return gate.releaseLine(lineOf()) > 0
+  }
+
   // Does this node occupy a host slot right now? An active node whose task died no
   // longer does: its seat is gone and its next attempt asks again.
   function nodeHoldsSlot(state, node) {
@@ -1140,10 +1172,14 @@ export function createEngineAdapter({
     if (gate === undefined || typeof gate.acquire !== 'function') return false
     const state = journal.state()
     const runId = gateKey()
-    // A paused, failed or completed run holds nothing. Releasing first and returning here
-    // also keeps a finished run from adopting a slot in the same pass it releases it:
-    // that pair reported progress for ever and spun the whole host.
-    if (state.status !== 'running') return (gate.releaseRun?.(runId) ?? 0) > 0
+    // A paused, failed or completed run holds nothing — neither a node seat nor its line.
+    // Releasing first and returning here also keeps a finished run from adopting a slot in
+    // the same pass it releases it: that pair reported progress for ever and spun the host.
+    if (state.status !== 'running') {
+      const releasedNodes = (gate.releaseRun?.(runId) ?? 0) > 0
+      const releasedLine = releaseLineSlot()
+      return releasedNodes || releasedLine
+    }
     let changed = false
     for (const node of Object.values(state.nodes ?? {})) {
       if (node.kind === 'gate') continue
@@ -1377,6 +1413,25 @@ export function createEngineAdapter({
       commit(() => reopened)
       await runEffects(reopened)
       progress = true
+    }
+    // The line slot comes first, before any node asks for a seat. A host runs a few lines
+    // at once; a line that is still waiting gets no seat for its nodes, so it holds no
+    // model session and its nodes stay pending with reason `line-limit`. That is a wait,
+    // not a refusal: the run stays `running` and its own journal is unchanged otherwise.
+    const lineVerdict = acquireLineSlot(state)
+    if (lineVerdict !== undefined && lineVerdict.ok === false) {
+      for (const nodeId of core.ready(state, { includeQuota: true })) {
+        const node = state.nodes[nodeId]
+        if (node === undefined || node.blockedReason === 'quota') continue
+        const blocked = commit((snapshot) => core.gateBlocked(snapshot, {
+          nodeId, reason: 'line-limit', running: lineVerdict.running, limit: lineVerdict.limit, at: now(),
+        }))
+        if (blocked.length > 0) {
+          await runEffects(blocked)
+          progress = true
+        }
+      }
+      return progress
     }
     let guard = 0
     while (guard++ < MAX_ACTIVATE_PER_STEP) {
@@ -1723,7 +1778,17 @@ export function createEngineAdapter({
     if (state.status === 'running' || state.status === 'paused') return { runId: state.runId, started: false, view: sync() }
     const problem = validatePipelineDefinition(def)
     if (problem !== undefined) throw Object.assign(new Error(problem), { code: 'bot/invalid' })
-    const produced = commit(() => core.start(def, { now, id: runId, policyVersion: def?.policyVersion }))
+    const produced = commit(() => core.start(def, {
+      now,
+      id: runId,
+      policyVersion: def?.policyVersion,
+      ...(line === undefined ? {} : { line }),
+      ...(ownerBot === undefined ? {} : { ownerBot }),
+    }))
+    // Starting it is this process driving it. A run whose first nodes are gates dispatches
+    // nothing for a while, and the overview must not call it "not driven" meanwhile: that
+    // sentence means "rebuilt from its journal, nobody here runs it".
+    active = true
     await pump.pump()
     return { runId: journal.state().runId, started: true, events: produced, view: sync() }
   }
@@ -2061,11 +2126,15 @@ export function createEngineAdapter({
     if (action === 'pause' || action === 'resume') {
       const produced = commit((snapshot) => (action === 'pause' ? core.pause(snapshot) : core.resume(snapshot)))
       await runEffects(produced)
+      // A paused run holds neither a node seat nor a line slot, and nothing will pump it
+      // again by itself: hand both back now so the next line enters immediately.
+      await reconcileSlots()
       return { events: produced, view: sync() }
     }
     if (action === 'stop') {
       const produced = commit((snapshot) => core.failRun(snapshot, { reason: input.reason ?? 'stopped by the user', at: now() }))
       await runEffects(produced)
+      await reconcileSlots()
       return { events: produced, view: sync() }
     }
     if (action === 'recheck') return recheckNode(String(input.nodeId ?? input.gateId ?? ''))
@@ -2355,6 +2424,7 @@ export function createEngineAdapter({
       pump.dispose()
       budgetUsage.clear()
       rt?.engineGate?.releaseRun?.(gateKey())
+      releaseLineSlot()
       unsubscribe?.()
       if (typeof unsubscribeUsage === 'function') unsubscribeUsage()
       if (rt?.engines instanceof Map && room?.id !== undefined && rt.engines.get(room.id) === adapter) rt.engines.delete(room.id)

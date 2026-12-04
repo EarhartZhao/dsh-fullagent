@@ -18,6 +18,11 @@ const REPORT_KINDS = new Set(['ready', 'blocked', 'failed', 'handback', 'attenti
 export function emptyState() {
   return {
     runId: null,
+    // A run is one task line: a main agent built it and supervises it. Both are optional
+    // in `run.started`, so a journal written before P1 reads as `line = runId` and no
+    // owner at all instead of failing.
+    line: null,
+    ownerBot: null,
     pipeline: null,
     policyVersion: null,
     status: 'created',
@@ -73,6 +78,10 @@ export function apply(state, entry) {
     case EVENT.RUN_STARTED: {
       const pipeline = entry.pipeline
       state.runId = entry.runId
+      // A line is a run, so an event without the field (every run written before P1)
+      // means "this run is its own line" instead of an invalid state.
+      state.line = entry.line ?? entry.runId ?? null
+      state.ownerBot = entry.ownerBot ?? null
       state.pipeline = pipeline
       state.policyVersion = entry.policyVersion ?? pipeline?.policyVersion ?? null
       if (entry.brief !== undefined) state.brief = entry.brief
@@ -498,11 +507,17 @@ export function start(def, options = {}) {
   const runId = String(options.runId ?? id ?? `${pipeline.pipeline}-1`)
   const at = typeof options.now === 'function' ? options.now() : options.now ?? options.at
   const make = nextEvent(emptyState())
+  const line = typeof options.line === 'string' && options.line !== '' ? options.line : undefined
+  const ownerBot = typeof options.ownerBot === 'string' && options.ownerBot !== '' ? options.ownerBot : undefined
   const entry = make(EVENT.RUN_STARTED, {
     runId,
     pipeline,
     policyVersion: options.policyVersion ?? pipeline.policyVersion,
     ...(pipeline.brief === undefined ? {} : { brief: pipeline.brief }),
+    // Only written when known: an absent field is what makes an old journal readable
+    // under the same fold.
+    ...(line === undefined ? {} : { line }),
+    ...(ownerBot === undefined ? {} : { ownerBot }),
     ...(at === undefined ? {} : { at }),
   })
   return result([entry], { runId, pipeline })

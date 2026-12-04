@@ -225,8 +225,11 @@ function compareRuns(a, b) {
 }
 
 // `runs` is one entry per live run: { roomId, runId, pipeline, status, nodes?, driven?,
-// open?, panel } where `panel` is what `panel(state, { now })` returned, `driven` says
-// this process drives the run, and `open` counts its unanswered questions. `nodes` is the
+// open?, line?, ownerBot?, queued?, queuePosition?, panel } where `panel` is what
+// `panel(state, { now })` returned, `driven` says this process drives the run, `open`
+// counts its unanswered questions, `line`/`ownerBot` name the task line and the main agent
+// that built it (P1), and `queued`/`queuePosition` say the line is waiting for a host line
+// slot and where it stands. `nodes` is the
 // run's node count (the adapter's view has it; `panel()` only counts blocked nodes), so it
 // is taken from the entry and falls back to a panel that carries `progress.total` itself.
 // Every count is copied from that run, never summed across runs.
@@ -257,7 +260,18 @@ export function runsPanel(runs = []) {
         open: Number.isFinite(entry.open) ? entry.open : (head.human ?? 0),
         driven: entry.driven === true,
         budget: typeof head.budget === 'number' ? head.budget : null,
-        line: typeof single.line === 'string' ? single.line : '',
+        // `line` is the task line id when the host knows one (P1: one run = one line).
+        // A caller that has only the panel gets the panel's own line, which is what this
+        // field held before P1; `panelLine` always carries it, and the text below reads it.
+        line: typeof entry.line === 'string' && entry.line !== ''
+          ? entry.line
+          : (typeof single.line === 'string' ? single.line : ''),
+        panelLine: typeof single.line === 'string' ? single.line : '',
+        ownerBot: entry.ownerBot ?? null,
+        // A line waiting for a host line slot, and its place in that queue. Its nodes are
+        // pending, so nothing here may draw it as work in progress.
+        queued: entry.queued === true,
+        queuePosition: Number.isFinite(entry.queuePosition) ? entry.queuePosition : null,
         tone: single.tone ?? 'gray',
       }
     })
@@ -275,16 +289,20 @@ export function runsPanel(runs = []) {
   const folded = rows.length - listed.length
   const lines = listed.map((row) => {
     const label = row.roomId === '' ? (row.runId ?? 'run') : row.roomId
-    // A run recovered from its journal is not being driven by this process: saying
-    // "进行中" alone would read as if it were working right now.
-    const status = row.status === 'running' && row.driven === false
-      ? `${RUN_STATUS_TEXT.running}（本进程未驱动）`
-      : (RUN_STATUS_TEXT[row.status] ?? row.status)
+    // A line waiting for a host line slot has no node running: saying "进行中" would claim
+    // work that is not happening. It gets its own status, with its place in the queue.
+    const status = row.queued
+      ? (row.queuePosition === null ? '任务线排队' : `任务线排队（第 ${row.queuePosition} 位）`)
+      : row.status === 'running' && row.driven === false
+        // A run recovered from its journal is not being driven by this process: saying
+        // "进行中" alone would read as if it were working right now.
+        ? `${RUN_STATUS_TEXT.running}（本进程未驱动）`
+        : (RUN_STATUS_TEXT[row.status] ?? row.status)
     // A question the run's own line does not already show. The panel only counts the
     // questions on nodes still in play, so a budget question on a node that already
     // passed is invisible there and must still be visible here — once, not twice.
-    const waiting = row.open > 0 && !/等你处理/.test(row.line) ? ` · 待答复 ${row.open}` : ''
-    return `${label}：${status}${row.line === '' ? '' : ` · ${row.line}`}${waiting}`
+    const waiting = row.open > 0 && !/等你处理/.test(row.panelLine) ? ` · 待答复 ${row.open}` : ''
+    return `${label}：${status}${row.panelLine === '' ? '' : ` · ${row.panelLine}`}${waiting}`
   })
   if (folded > 0) lines.push(`另有 ${folded} 个已结束或未驱动的 run`)
   const text = lines.join('\n')
@@ -293,6 +311,8 @@ export function runsPanel(runs = []) {
   const parts = [`${rows.length} 个 run`]
   if (totalOf('human') > 0) parts.push(`等你处理 ${totalOf('human')}`)
   if (totalOf('blocked') > 0) parts.push(`卡住 ${totalOf('blocked')}`)
+  const queuedCount = rows.filter(row => row.queued).length
+  if (queuedCount > 0) parts.push(`任务线排队 ${queuedCount}`)
   if (totalOf('running') > 0) parts.push(`在跑 ${totalOf('running')}`)
   if (budgets.length > 0) parts.push(`预算 ${Math.round(Math.max(...budgets) * 100)}%`)
   return { empty: false, headline: parts.join(' · '), rows, text }

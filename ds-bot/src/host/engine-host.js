@@ -16,6 +16,15 @@ const safe = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_')
 // range a laptop and a server can both live with.
 export const defaultHostRunning = (count = cpus().length) => Math.min(16, Math.max(4, count))
 
+// One run is one task line, and a person supervises only so many lines at once. Three is
+// the default concurrent line count, not three tasks in total: a line may hold many nodes
+// and run for hours. A host may raise it (tests, a bigger machine) through `maxLines`.
+export const defaultMaxLines = 3
+
+// The pseudo node id that keys a line's slot in the same FIFO gate nodes use. No real
+// node id can contain NUL, so a line slot and a node slot can never collide.
+const LINE_SLOT = '\u0000line'
+
 // The one counter every run shares. A held slot is keyed by run and node; a refused
 // request stays in `waiting` with the moment it first asked, so a freed slot serves the
 // earliest request across all runs instead of the pump that happened to run first.
@@ -166,19 +175,40 @@ export function install(rt, options = {}) {
   const limit = Number.isFinite(options.globalRunning) && options.globalRunning > 0
     ? Math.floor(options.globalRunning)
     : defaultHostRunning()
+  const lineLimit = Number.isFinite(options.maxLines) && options.maxLines > 0
+    ? Math.floor(options.maxLines)
+    : defaultMaxLines
   // A release wakes every adapter: the slot freed in one run may belong to a node queued
   // in another, and nothing else would tell that run to ask again.
-  rt.engineGate = createEngineGate({
-    limit,
-    wake: () => {
-      for (const adapter of rt.engines.values()) {
-        try {
-          void adapter.pump?.()?.catch?.(() => {})
-        } catch {
-          // a disposed adapter's pump resolves; nothing to do here
-        }
+  const wake = () => {
+    for (const adapter of rt.engines.values()) {
+      try {
+        void adapter.pump?.()?.catch?.(() => {})
+      } catch {
+        // a disposed adapter's pump resolves; nothing to do here
       }
+    }
+  }
+  rt.engineGate = createEngineGate({ limit, wake })
+  // The line counter is the same FIFO gate with its own limit, keyed by task line instead
+  // of room+node: a run asks for one line slot before any of its nodes asks for a seat, so
+  // the fourth line waits its turn instead of queueing nodes one by one against the
+  // eighth seat. Both counters sit behind the object the adapter already reaches.
+  const lineGate = createEngineGate({ limit: lineLimit, wake })
+  Object.assign(rt.engineGate, {
+    lineLimit,
+    lines: () => lineGate.running(),
+    // Where a line stands: holding a slot, waiting for one, and its place in the queue
+    // (1-based, in first-asked order). A line that never asked is neither.
+    lineOf(lineId) {
+      const id = String(lineId)
+      if (lineGate.holds(id, LINE_SLOT)) return { held: true, queued: false, position: null }
+      const position = lineGate.waiting().findIndex(record => record.runId === id)
+      return { held: false, queued: position >= 0, position: position >= 0 ? position + 1 : null }
     },
+    acquireLine: (lineId, since) => lineGate.acquire(String(lineId), LINE_SLOT, since),
+    holdsLine: lineId => lineGate.holds(String(lineId), LINE_SLOT),
+    releaseLine: lineId => lineGate.releaseRun(String(lineId)),
   })
 
   // The run lives inside the room's own folder so every task it dispatches passes
@@ -202,6 +232,8 @@ export function install(rt, options = {}) {
       room,
       pipeline: options.pipeline,
       dir: options.dir ?? runDirOf(room),
+      ...(options.line === undefined ? {} : { line: options.line }),
+      ...(options.ownerBot === undefined ? {} : { ownerBot: options.ownerBot }),
       ...(options.root === undefined ? {} : { root: options.root }),
       ...(options.toolsDir === undefined ? {} : { toolsDir: options.toolsDir }),
       save: () => rt.save(),
@@ -275,6 +307,9 @@ export function install(rt, options = {}) {
         continue
       }
       if (model === undefined || model === null) continue
+      // A run is one task line; a journal from before P1 reads as its own line.
+      const line = model.line ?? model.runId ?? null
+      const place = line === null ? { held: false, queued: false, position: null } : rt.engineGate.lineOf(line)
       runs.push({
         roomId,
         runId: model.runId ?? null,
@@ -285,6 +320,14 @@ export function install(rt, options = {}) {
         // questions that still wait for a person in any state.
         driven: model.driven === true,
         open: Array.isArray(model.attention) ? model.attention.length : 0,
+        // P1: a line waiting for a host line slot is not running its nodes, and it must
+        // never be presented as if it were. `queued` comes from the line queue itself, not
+        // from `driven` being false: a line this process has not dispatched anything for
+        // looks identical to that flag, so the two facts are kept apart.
+        line,
+        ownerBot: model.ownerBot ?? null,
+        queued: place.queued === true,
+        queuePosition: place.queued === true ? place.position : null,
         panel: model.panel,
       })
     }
