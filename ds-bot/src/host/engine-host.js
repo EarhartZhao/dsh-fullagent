@@ -6,6 +6,7 @@ import { cpus } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createEngineAdapter, validatePipelineDefinition } from './engine-adapter.js'
+import { runsPanel } from './engine/panel.js'
 
 const safe = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_')
 
@@ -260,6 +261,32 @@ export function install(rt, options = {}) {
     }
   }
 
+  // The host-level overview: one row per room this process drives, running or already
+  // finished. It reads each adapter's materialized view and never changes a run; the
+  // ordering lives in `runsPanel`.
+  function engineRuns() {
+    const runs = []
+    for (const [roomId, adapter] of rt.engines) {
+      let model
+      try {
+        model = adapter.view?.()
+      } catch (error) {
+        rt.warn?.('ds-bot: reading the engine overview of %s failed: %s', roomId, error)
+        continue
+      }
+      if (model === undefined || model === null) continue
+      runs.push({
+        roomId,
+        runId: model.runId ?? null,
+        pipeline: model.pipeline ?? null,
+        status: model.status ?? 'created',
+        nodes: model.progress?.total ?? null,
+        panel: model.panel,
+      })
+    }
+    return runsPanel(runs)
+  }
+
   function closeEngine(roomId) {
     const adapter = rt.engines.get(roomId)
     if (adapter !== undefined) adapter.dispose()
@@ -268,5 +295,5 @@ export function install(rt, options = {}) {
     if (room?.engine !== undefined) delete room.engine
   }
 
-  Object.assign(rt, { engines: rt.engines, openEngine, pipelineEngineOf, pipelineTaskOf, recoverEngines, closeEngine })
+  Object.assign(rt, { engines: rt.engines, openEngine, pipelineEngineOf, pipelineTaskOf, engineRuns, recoverEngines, closeEngine })
 }

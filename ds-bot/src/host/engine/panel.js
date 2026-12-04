@@ -194,3 +194,82 @@ export function panel(state = {}, { now, stalled } = {}) {
     folds,
   }
 }
+
+// ---- the host-level overview (M4 §5) -------------------------------------------
+// `panel()` above stays the single-run projection: one node's five groups, one run's
+// line. A host runs several rooms at once, and a person needs one row per run before
+// opening any of them, so this is a separate aggregation over those panels — it reads
+// them and never changes what they mean.
+export const RUN_STATUS_TEXT = Object.freeze({
+  created: '还没开始',
+  running: '进行中',
+  paused: '已暂停',
+  completed: '已完成',
+  failed: '已失败',
+})
+
+// The run a person can act on comes first: most questions waiting, then most blocked,
+// then most running. Room id breaks ties, so the order is stable between reads.
+function compareRuns(a, b) {
+  if (b.human !== a.human) return b.human - a.human
+  if (b.blocked !== a.blocked) return b.blocked - a.blocked
+  if (b.running !== a.running) return b.running - a.running
+  return a.roomId < b.roomId ? -1 : a.roomId > b.roomId ? 1 : 0
+}
+
+// `runs` is one entry per live run: { roomId, runId, pipeline, status, nodes?, panel }
+// where `panel` is what `panel(state, { now })` returned. `nodes` is the run's node
+// count (the adapter's view has it; `panel()` only counts blocked nodes), so it is
+// taken from the entry and falls back to a panel that carries `progress.total` itself.
+// Every count is copied from that run, never summed across runs.
+export function runsPanel(runs = []) {
+  const rows = (Array.isArray(runs) ? runs : [])
+    .filter(entry => entry !== null && typeof entry === 'object' && entry.panel !== undefined && entry.panel !== null)
+    .map((entry) => {
+      const single = entry.panel
+      const head = single.head ?? {}
+      const status = String(entry.status ?? 'created')
+      const nodes = Number.isFinite(entry.nodes)
+        ? entry.nodes
+        : (Number.isFinite(single.progress?.total) ? single.progress.total : null)
+      return {
+        roomId: String(entry.roomId ?? ''),
+        runId: entry.runId ?? null,
+        pipeline: entry.pipeline ?? null,
+        status,
+        nodes,
+        running: head.running ?? 0,
+        blocked: head.blocked ?? 0,
+        human: head.human ?? 0,
+        budget: typeof head.budget === 'number' ? head.budget : null,
+        line: typeof single.line === 'string' ? single.line : '',
+        tone: single.tone ?? 'gray',
+      }
+    })
+    .sort(compareRuns)
+
+  if (rows.length === 0) {
+    return { empty: true, headline: '没有进行中的 run', rows: [], text: '没有进行中的 run' }
+  }
+  // One run per line. A finished run keeps a line of its own, labelled, but not its
+  // single-run summary: that line counts "在跑" from a counter the run's own journal
+  // stopped updating, which would read as work still happening inside a dead run.
+  const lineOf = (row) => {
+    const label = row.roomId === '' ? (row.runId ?? 'run') : row.roomId
+    const status = RUN_STATUS_TEXT[row.status] ?? row.status
+    const detail = row.status === 'completed' ? '全部通过' : row.status === 'running' ? row.line : ''
+    return `${label}：${status}${detail === '' ? '' : ` · ${detail}`}`
+  }
+  const text = rows.map(lineOf).join('\n')
+  const totalOf = key => rows.reduce((sum, row) => sum + (Number.isFinite(row[key]) ? row[key] : 0), 0)
+  // A question or a blocked node stays real until answered, whichever state the run is
+  // in; "running" only counts runs that can still start work.
+  const liveRunning = rows.filter(row => row.status === 'running').reduce((sum, row) => sum + row.running, 0)
+  const budgets = rows.map(row => row.budget).filter(value => typeof value === 'number')
+  const parts = [`${rows.length} 个 run`]
+  if (totalOf('human') > 0) parts.push(`等你处理 ${totalOf('human')}`)
+  if (totalOf('blocked') > 0) parts.push(`卡住 ${totalOf('blocked')}`)
+  if (liveRunning > 0) parts.push(`在跑 ${liveRunning}`)
+  if (budgets.length > 0) parts.push(`预算 ${Math.round(Math.max(...budgets) * 100)}%`)
+  return { empty: false, headline: parts.join(' · '), rows, text }
+}
