@@ -36,12 +36,16 @@ export const DEFAULT_BOTS = Object.freeze([
   { id: 'bot-dev', name: 'dev' },
 ])
 
-export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
+export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, rooms, tokenUsage }) {
   const team = bots.map(bot => ({ ...bot }))
   const byId = new Map(team.map(bot => [bot.id, bot]))
   // A group that was just created: no `sessions` map and no `seen` map yet, only its
-  // members. That is the shape the first real dispatch died on.
-  const room = { id: 'room-1', name: 'SDLC', workDir: dir, members: team.map(bot => bot.id) }
+  // members. That is the shape the first real dispatch died on. `rooms` lets one host
+  // own several runs (M4's host-wide gate); the first one stays the default `room`.
+  const roomList = (rooms ?? [{ id: 'room-1', name: 'SDLC', workDir: dir }])
+    .map(item => ({ members: team.map(bot => bot.id), ...item }))
+  const byRoom = new Map(roomList.map(item => [item.id, item]))
+  const room = roomList[0]
   const tasks = []
   const delivered = []
   const attached = []
@@ -71,6 +75,19 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     async deliver(payload) { delivered.push(payload) },
     // What recover() asks when a restart decides whether a dispatch is still alive.
     taskById: id => tasks.find(task => task.id === id),
+    // M4 budget: the host's session projection is the only source of token usage. A
+    // test that wants the engine to see usage supplies `tokenUsage(sessionId)`.
+    resolveAgent: async sessionId => ({ id: sessionId, session: { id: sessionId } }),
+    ctx: {
+      get: name => (name === 'sessionProjections' && tokenUsage !== undefined
+        ? {
+            snapshot: (agent) => {
+              const value = tokenUsage(agent?.session?.id ?? agent?.id)
+              return value === undefined ? {} : { tokenUsage: value }
+            },
+          }
+        : undefined),
+    },
     // The engine attaches worker_spawn/worker_list to the sessions that may spawn.
     async attachWorkerTools(sessionId) { attached.push(sessionId) },
     // M3b: an engine task session is pinned to a preset. The host channel is the
@@ -80,7 +97,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     permissionPresets: { set: (session, preset) => presets.push({ sessionId: session?.id ?? session, preset }) },
     logRoom(_room, line) { logs.push(line) },
     save: async () => {},
-    roomOf: id => (id === room.id ? room : undefined),
+    roomOf: id => byRoom.get(id),
     // The real store's two lookups: botOf is id-only, findBot takes an id or a name.
     botOf: id => byId.get(id),
     findBot(ref) {
@@ -105,7 +122,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS }) {
     warn(...args) { warnings.push(args.map(String).join(' ')) },
   }
   return {
-    rt, room, tasks, attached, presets, delivered, notifications, logs, warnings,
+    rt, room, rooms: roomList, tasks, attached, presets, delivered, notifications, logs, warnings,
     emitTask: event => Promise.all([...listeners].map(listener => listener({ roomId: room.id, ...event }))),
   }
 }
