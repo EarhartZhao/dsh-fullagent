@@ -43,6 +43,8 @@
 - 面板按 run 分组：每个 run 一行（节点数/在跑/卡住/预算），房间详情里仍是单 run 的五行；
 - 不动 `panel()` 的纯函数语义，另加一个 `runsPanel(state[])` 的聚合层。
 
+> 最终形态见 `TECHNICAL-DESIGN.md` §11.5：两段渲染（逐个列 + 折叠一行）、行带 `driven` / `open`、行尾补「待答复 N」、对外是 Main-only 的只读工具 `engine_overview`。本节记录的是当时的计划。
+
 ## 6. 文件归属
 
 | 谁 | 文件 | 内容 |
