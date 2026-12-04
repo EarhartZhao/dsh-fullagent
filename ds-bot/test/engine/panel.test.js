@@ -32,7 +32,7 @@ function gateOf(n, { bind = [] } = {}) {
   }
 }
 
-function stateOf(nodes, { running = 0, budget = null, tasks = [] } = {}) {
+function stateOf(nodes, { running = 0, budget = null, tasks = [], status = 'running' } = {}) {
   const nodesById = {}
   const gates = {}
   const taskById = {}
@@ -43,7 +43,7 @@ function stateOf(nodes, { running = 0, budget = null, tasks = [] } = {}) {
   }
   for (const task of tasks) taskById[task.id] = task
   return {
-    runId: 'run-panel', status: 'running', seq: 10, updatedAt: NOW,
+    runId: 'run-panel', status, seq: 10, updatedAt: NOW,
     // 预算在 state 上：它来自 run 的 token 统计，不是 pipeline 定义的一部分。
     ...(budget === null ? {} : { budget }),
     pipeline: {
@@ -270,4 +270,27 @@ test('[P9] 目标节点 active 时，下游仍折叠到它：一行 root + block
   ], { running: 0 }), { now: NOW })
   assert.equal(groupOf(passed, 'upstream').count, 0)
   assert.deepEqual(passed.folds, [])
+})
+
+// A run that has ended must not claim work: the journal's running counter and its quota
+// group keep their last values, so the panel is where the contradiction would show.
+test('[P10] 已结束的 run 不报在跑/排队；暂停的 run 按事实报', () => {
+  const nodes = [
+    node('S0', { status: 'passed', reason: null, wait: 5 * MIN }),
+    node('Q1', { status: 'blocked', reason: 'quota', needs: ['S0'], wait: 5 * MIN }),
+  ]
+  const failed = panel(stateOf(nodes, { running: 2, status: 'failed' }), { now: NOW })
+  assert.equal(failed.head.running, 0, 'failed 的 run 不可能在跑')
+  assert.equal(failed.head.quota, 0, 'failed 的 run 也不会排队')
+  assert.doesNotMatch(failed.line, /在跑|配额排队/)
+
+  const completed = panel(stateOf(nodes, { running: 2, status: 'completed' }), { now: NOW })
+  assert.equal(completed.head.running, 0, 'completed 的 run 不可能在跑')
+  assert.equal(completed.head.quota, 0, 'completed 的 run 不可能排队')
+
+  // Paused is not ended: the tasks are still alive, so the numbers are the truth.
+  const paused = panel(stateOf(nodes, { running: 2, status: 'paused' }), { now: NOW })
+  assert.equal(paused.head.running, 2, '暂停的任务还活着，照实报')
+  assert.equal(paused.head.quota, 1, '排队的节点仍然在队列里')
+  assert.match(paused.line, /在跑 2/)
 })
