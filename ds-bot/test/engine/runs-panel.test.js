@@ -5,7 +5,7 @@
 //   runsPanel(runs) -> { rows: RunRow[], text: string }
 //   runs: Array<{ roomId, runId, pipeline, status, panel }>
 //   RunRow: { roomId, runId, pipeline, status, nodes, running, blocked, human,
-//             budget, line, tone }
+//             budget, panelLine, taskLine, tone }
 //   - every number is copied from that run's own panel, never re-derived or summed;
 //   - budget is null when the run has no budget (never 0 to mean "0% used");
 //   - order: human desc, blocked desc, running desc, roomId asc (stable);
@@ -36,14 +36,15 @@ test('[RP1] 每个 run 恰好一行，数字原样搬自该 run 的 panel（不�
   const rowA = view.rows.find(row => row.roomId === 'room-a')
   const rowB = view.rows.find(row => row.roomId === 'room-b')
   assert.deepEqual(
-    { nodes: rowA.nodes, running: rowA.running, blocked: rowA.blocked, human: rowA.human, budget: rowA.budget, tone: rowA.tone, line: rowA.line },
-    { nodes: 11, running: 4, blocked: 3, human: 2, budget: 0.41, tone: 'red', line: a.panel.line },
+    { nodes: rowA.nodes, running: rowA.running, blocked: rowA.blocked, human: rowA.human, budget: rowA.budget, tone: rowA.tone, panelLine: rowA.panelLine },
+    { nodes: 11, running: 4, blocked: 3, human: 2, budget: 0.41, tone: 'red', panelLine: a.panel.line },
   )
   assert.deepEqual(
     { nodes: rowB.nodes, running: rowB.running, blocked: rowB.blocked, human: rowB.human, budget: rowB.budget },
     { nodes: 7, running: 0, blocked: 1, human: 0, budget: null },
     '不许把两个 run 加总成一行，也不许把 null 写成 0',
   )
+  assert.equal(rowA.line, undefined, '旧的歧义字段已删除：line 只表一件事')
   assert.equal(rowA.status, 'running')
   assert.equal(rowA.pipeline, 'product-full')
   assert.equal(rowA.runId, 'run-room-a')
@@ -104,4 +105,15 @@ test('[RP6] 总览能渲染成文本：一个 run 一行，空宿主一句', () 
   assert.match(lines[0], /等你处理 1/, '行里要有可读的摘要')
   assert.match(lines[1], /beta/)
   assert.match(lines[1], /卡住 2/)
+})
+
+// 两个名字各表一件事：handler 给的任务线 id 进 taskLine，面板文字进 panelLine。
+test('[RP7] taskLine 与 panelLine 分开：旧调用方没有任务线 id 时 taskLine 为空', () => {
+  const withLine = runsPanel([{ ...run('r1', single({ human: 1 })), taskLine: 'line-alpha' }])
+  assert.equal(withLine.rows[0].taskLine, 'line-alpha')
+  assert.equal(withLine.rows[0].panelLine, withLine.rows[0].panelLine)
+
+  const withoutLine = runsPanel([run('r2', single({ blocked: 2 }))])
+  assert.equal(withoutLine.rows[0].taskLine ?? null, null, '没有任务线 id 就如实为空，不拿面板文字冒充')
+  assert.equal(withoutLine.rows[0].line, undefined)
 })

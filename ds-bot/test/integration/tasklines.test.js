@@ -7,6 +7,9 @@
 //   createEngineAdapter({ ..., line?, ownerBot? })   // both optional
 //   core.start(def, { id, now, policyVersion, line?, ownerBot? })
 //   run.started carries line/ownerBot when given; apply defaults line = runId.
+//   engineRuns().rows[]: taskLine = the task-line id, panelLine = that run's panel text;
+//   there is no ambiguous `line` field. A restored line holds a line slot only while this
+//   process drives it or it has a non-gate node that wants a slot.
 //   install(rt, { maxLines = 3, globalRunning })     // host-level line cap
 //   a queued line: nodes stay pending, events quota.blocked{ reason: 'line-limit' },
 //   no new run status, no new event kind; panel quota group shows it; overview text
@@ -168,9 +171,11 @@ test('[L5] 任务线身份：run.started 带 line/ownerBot，总览每行都有�
   const view = host.rt.engineRuns()
   const rowA = view.rows.find(row => row.roomId === 'room-a')
   const rowB = view.rows.find(row => row.roomId === 'room-b')
-  assert.equal(rowA.line, 'line-alpha')
+  assert.equal(rowA.taskLine, 'line-alpha', 'taskLine 是任务线 id')
+  assert.equal(rowA.line, undefined, '旧的歧义字段 line 已删除')
   assert.equal(rowA.ownerBot, 'bot-main')
-  assert.equal(rowB.line, rowB.runId, '没指定时 line 默认等于 runId')
+  assert.equal(rowA.panelLine, a.view().panel.line, 'panelLine 是那一段面板文字')
+  assert.equal(rowB.taskLine, rowB.runId, '没指定时任务线 id 默认等于 runId')
   assert.equal(rowB.ownerBot ?? null, null, '没有构建者时如实为空')
   a.dispose()
   b.dispose()
@@ -193,4 +198,96 @@ test('[L6] 本进程启动的门禁线算在驱动，总览不许说它未驱动
   assert.match(view.text, /进行中/)
   assert.doesNotMatch(view.text, /未驱动/)
   adapter.dispose()
+})
+
+// 一条线只在「本进程在驱动」或「它有非门禁节点要席位」时占线名额。否则停在门禁前的
+// 恢复线会把整台宿主锁死——这是真机验证时抓到的问题（demo 那条停在 G7 的线占满名额，
+// 新起的四条线全部排队）。
+const gateDef = () => pipeline([
+  { id: 'G1', kind: 'gate', approver: 'human', needs: [], binds: [], ask: [{ q: '这条线继续吗？', ifRejected: '不继续' }], rejectTargets: [] },
+  work('W1', 'pm', ['G1']),
+])
+
+// 模拟宿主重启：旧 adapter 全部消失，内存计数清零，run 只剩盘上的 journal。
+function restart(host, options = {}) {
+  for (const adapter of [...host.rt.engines.values()]) adapter.dispose()
+  host.rt.engines.clear()
+  delete host.rt.engineGate
+  installEngineHost(host.rt, { globalRunning: 20, maxLines: 3, ...options })
+  host.rt.state = { rooms: Object.fromEntries(host.rooms.map(room => [room.id, room])) }
+}
+
+test('[L7] 停在门禁、本进程没驱动的恢复线不占线名额，新线能起满 3 条', async (t) => {
+  const { host } = hostWithRooms(t, ['room-g', 'room-a', 'room-b', 'room-c'])
+  const gateLine = await startLine(host, 'room-g', gateDef())
+  assert.equal(gateLine.journal.state().nodes.G1.status, 'active', '门禁线开局把门禁打开')
+  assert.equal(host.rt.engineGate.lines(), 1, '启动时它在驱动，占一条')
+
+  restart(host)
+  await host.rt.recoverEngines()
+  const restored = host.rt.engines.get('room-g')
+  assert.ok(restored !== undefined)
+  assert.equal(restored.journal.state().status, 'running', '盘上仍是 running')
+  assert.equal(host.rt.engineGate.lines(), 0, '停在门禁、没人驱动的恢复线要让位')
+
+  const lines = []
+  for (const [index, room] of ['room-a', 'room-b', 'room-c'].entries()) {
+    lines.push(await startLine(host, room, defFor(String.fromCharCode(65 + index), 1)))
+  }
+  assert.equal(host.rt.engineGate.lines(), 3, '让位之后新线能起满 3 条')
+  assert.ok(lines.every(adapter => activeCount(adapter) === 1), '三条新线的节点都在跑')
+  restored.dispose()
+  lines.forEach(adapter => adapter.dispose())
+})
+
+test('[L8] 真在跑工作节点的恢复线仍然占名额', async (t) => {
+  const { host } = hostWithRooms(t, ['room-w'])
+  const workLine = await startLine(host, 'room-w', defFor('W', 1))
+  assert.equal(activeCount(workLine), 1)
+  assert.equal(host.rt.engineGate.lines(), 1)
+
+  restart(host)
+  // 生产里的重启路径：recoverEngines 打开每个 run 并 pump 一次。
+  await host.rt.recoverEngines()
+  const restored = host.rt.engines.get('room-w')
+  assert.ok(restored !== undefined, '恢复出来的 run 要重新挂上')
+  const state = restored.journal.state()
+  assert.equal(state.nodes.W0.status, 'active', '盘上节点还在跑')
+  assert.equal(host.rt.engineGate.lines(), 1, '有非门禁节点要席位，就仍然占名额')
+  restored.dispose()
+})
+
+test('[L9] 被让位的线重新要跑时按 startedAt 排到队首，先拿到名额', async (t) => {
+  const { host } = hostWithRooms(t, ['room-g', 'room-a', 'room-b', 'room-c', 'room-d'])
+  await startLine(host, 'room-g', gateDef())
+  restart(host)
+  await host.rt.recoverEngines()
+  const recovered = host.rt.engines.get('room-g')
+  assert.ok(recovered !== undefined)
+  assert.equal(host.rt.engineGate.lines(), 0, '先让位')
+
+  const a = await startLine(host, 'room-a', defFor('A'))
+  const b = await startLine(host, 'room-b', defFor('B'))
+  const c = await startLine(host, 'room-c', defFor('C'))
+  assert.equal(host.rt.engineGate.lines(), 3)
+
+  // 门禁线重新需要跑：签字后 W1 要席位，但三条名额都占着，只能排队。
+  await recovered.onGoalControl({ action: 'approve', gateId: 'G1', bound: [] })
+  await recovered.pump()
+  assert.equal(activeCount(recovered), 0, '没有名额就不许把 W1 跑起来')
+  assert.ok(blockedEvents(recovered).some(entry => entry.reason === 'line-limit'), '排队的线要落 line-limit')
+  const row = host.rt.engineRuns().rows.find(item => item.roomId === 'room-g')
+  assert.equal(row.queued, true, '总览里它是排队状态')
+  assert.equal(row.queuePosition, 1, '它的 startedAt 最早，排第 1 位')
+
+  // 后来者排在它后面。
+  const d = await startLine(host, 'room-d', defFor('D'))
+  assert.deepEqual(pendingNodes(d), ['D0'])
+  assert.equal(host.rt.engineRuns().rows.find(item => item.roomId === 'room-d').queuePosition, 2)
+
+  await complete(host, a, 'A0')
+  for (const adapter of [b, c, recovered, d]) await adapter.pump()
+  assert.equal(activeCount(recovered), 1, '释放一条后，排在队首的门禁线先拿到名额')
+  assert.deepEqual(pendingNodes(d), ['D0'], '后来的 D 还没轮到')
+  for (const adapter of [a, b, c, d, recovered]) adapter.dispose()
 })
