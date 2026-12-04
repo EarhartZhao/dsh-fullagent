@@ -125,12 +125,19 @@ export function panel(state = {}, { now, stalled } = {}) {
   const clock = Number.isFinite(now) ? now : (state.updatedAt ?? state.startedAt ?? 0)
   const downstreamCount = id => descendantsOf(staticNodes, id).length
 
+  // A run that has ended cannot be running or queueing for a slot. The per-run counter
+  // and the quota-group items keep whatever the journal last said, so repeating them
+  // would claim work inside a run that will never start it. Paused is not ended: its
+  // tasks are still alive, so it keeps reporting what it has.
+  const ended = state.status === 'completed' || state.status === 'failed'
+
   const items = []
   for (const node of nodes) {
     const reason = reasonOf(state, node, stalled)
     if (reason === undefined) continue
     const group = blockedGroupOf(reason)
     if (group === null) continue
+    if (ended && group === 'quota') continue
     const at = blockedAtOf(state, node, stalled)
     items.push({
       nodeId: node.id,
@@ -159,7 +166,7 @@ export function panel(state = {}, { now, stalled } = {}) {
   const human = countOf('human')
   const blocked = countOf('failed') + countOf('upstream') + countOf('stalled')
   const quota = countOf('quota')
-  const running = Number(state.quota?.running ?? 0)
+  const running = ended ? 0 : Number(state.quota?.running ?? 0)
   const budget = budgetRatioOf(state)
 
   const parts = []
@@ -251,25 +258,22 @@ export function runsPanel(runs = []) {
   if (rows.length === 0) {
     return { empty: true, headline: '没有进行中的 run', rows: [], text: '没有进行中的 run' }
   }
-  // One run per line. A finished run keeps a line of its own, labelled, but not its
-  // single-run summary: that line counts "在跑" from a counter the run's own journal
-  // stopped updating, which would read as work still happening inside a dead run.
-  const lineOf = (row) => {
-    const label = row.roomId === '' ? (row.runId ?? 'run') : row.roomId
-    const status = RUN_STATUS_TEXT[row.status] ?? row.status
-    const detail = row.status === 'completed' ? '全部通过' : row.status === 'running' ? row.line : ''
-    return `${label}：${status}${detail === '' ? '' : ` · ${detail}`}`
-  }
-  const text = rows.map(lineOf).join('\n')
+  // One run per line: its own status, then the same single-run summary the room's own
+  // panel shows. The panel already reports an ended run as having nothing running, so
+  // there is one reading of a run's numbers, not two.
+  const text = rows
+    .map((row) => {
+      const label = row.roomId === '' ? (row.runId ?? 'run') : row.roomId
+      const status = RUN_STATUS_TEXT[row.status] ?? row.status
+      return `${label}：${status}${row.line === '' ? '' : ` · ${row.line}`}`
+    })
+    .join('\n')
   const totalOf = key => rows.reduce((sum, row) => sum + (Number.isFinite(row[key]) ? row[key] : 0), 0)
-  // A question or a blocked node stays real until answered, whichever state the run is
-  // in; "running" only counts runs that can still start work.
-  const liveRunning = rows.filter(row => row.status === 'running').reduce((sum, row) => sum + row.running, 0)
   const budgets = rows.map(row => row.budget).filter(value => typeof value === 'number')
   const parts = [`${rows.length} 个 run`]
   if (totalOf('human') > 0) parts.push(`等你处理 ${totalOf('human')}`)
   if (totalOf('blocked') > 0) parts.push(`卡住 ${totalOf('blocked')}`)
-  if (liveRunning > 0) parts.push(`在跑 ${liveRunning}`)
+  if (totalOf('running') > 0) parts.push(`在跑 ${totalOf('running')}`)
   if (budgets.length > 0) parts.push(`预算 ${Math.round(Math.max(...budgets) * 100)}%`)
   return { empty: false, headline: parts.join(' · '), rows, text }
 }
