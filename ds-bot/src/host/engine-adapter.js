@@ -1951,6 +1951,71 @@ export function createEngineAdapter({
     }
   }
 
+  const REVIEW_ESCALATION_REFUSALS = {
+    'already-answered': 'That review question is already answered.',
+    'not-review-escalation': 'That question is not a review escalation.',
+    'unknown-review': 'The review node of that question is not in the run definition any more.',
+    'unknown-answer': 'Answer a review escalation with "rework upstream" or "stop the run".',
+    'accept-unwired': 'Accepting a failed review with its open findings is not implemented yet; rework the upstream node or stop the run.',
+  }
+
+  // The review escalation's answer decides the upstream work: "rework upstream" reopens
+  // the reviewed node (its own and its reviews' attempts are spent, so the new round
+  // carries the reason), and "stop the run" ends the run. The answer is recorded first,
+  // so the journal says what the person chose.
+  async function answerReviewEscalation(attentionId, answer) {
+    const state = journal.state()
+    const item = state.attention?.[attentionId]
+    if (item === undefined || item.answered !== null) {
+      return { accepted: false, code: 'bot/refused', message: REVIEW_ESCALATION_REFUSALS['already-answered'] }
+    }
+    if (item.reason !== 'review-escalation') {
+      return { accepted: false, code: 'bot/refused', message: REVIEW_ESCALATION_REFUSALS['not-review-escalation'] }
+    }
+    if (answer === 'accept with the open findings') {
+      return { accepted: false, code: 'bot/refused', message: REVIEW_ESCALATION_REFUSALS['accept-unwired'] }
+    }
+    if (answer !== 'rework upstream' && answer !== 'stop the run') {
+      return { accepted: false, code: 'bot/refused', message: REVIEW_ESCALATION_REFUSALS['unknown-answer'] }
+    }
+    commit((snapshot) => core.answerAttention(snapshot, { attentionId, answer, at: now() }))
+    if (answer === 'stop the run') {
+      const produced = commit((snapshot) => core.failRun(snapshot, {
+        reason: `review escalation on ${item.nodeId} stopped by the human`,
+        at: now(),
+      }))
+      log(`attention ${attentionId} answered: ${answer}; the run is stopped`)
+      await runEffects(produced)
+      return { accepted: true, attentionId, stopped: true, events: produced, view: sync() }
+    }
+    const review = (state.pipeline?.nodes ?? []).find(node => node.id === item.nodeId)
+    const upstreamId = review?.reviewOf
+    if (typeof upstreamId !== 'string' || upstreamId === '') {
+      return { accepted: false, code: 'bot/refused', message: REVIEW_ESCALATION_REFUSALS['unknown-review'] }
+    }
+    const note = `Review "${item.nodeId}" failed twice and asked for upstream changes; its open findings are in that review's file.`
+    let produced
+    try {
+      produced = commit((snapshot) => core.rework(snapshot, { nodeId: upstreamId, note, at: now() }))
+    } catch (error) {
+      if (error?.code === 'IllegalTransition') return { accepted: false, code: 'bot/refused', message: error.message }
+      throw error
+    }
+    log(`attention ${attentionId} answered: ${answer}; node ${upstreamId} reworked as attempt ${produced.attempt}`)
+    await runEffects(produced)
+    await pump.pump()
+    return {
+      accepted: true,
+      attentionId,
+      reworked: upstreamId,
+      taskId: produced.taskId,
+      attempt: produced.attempt,
+      staleCount: produced.staleCount,
+      events: produced,
+      view: sync(),
+    }
+  }
+
   // Answer a question raised by an agent or an escalated review. It only records the
   // answer; a stale node that was held by that question becomes activatable, so the
   // pump runs once afterwards. Refusals are structured, never thrown at the caller.
@@ -1963,6 +2028,12 @@ export function createEngineAdapter({
     // run's limit and resumes it, so it takes its own action.
     if (text === core.BUDGET_RAISE && journal.state().attention?.[id]?.reason === 'budget') {
       return raiseBudgetAnswer(id, text)
+    }
+    // A review escalation asks a person what to do about the upstream work. Answering it
+    // must decide that work: recording the answer alone re-dispatches the same review on
+    // the same artifacts (measured on a real run: attempt 3 failed exactly like 1 and 2).
+    if (journal.state().attention?.[id]?.reason === 'review-escalation') {
+      return answerReviewEscalation(id, text)
     }
     let produced
     try {
