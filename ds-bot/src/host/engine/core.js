@@ -442,6 +442,20 @@ export function apply(state, entry) {
       if (node !== undefined && node.status === 'active') node.blockedReason = 'running'
       break
     }
+    case EVENT.BUDGET_RAISED: {
+      const limit = Number(entry.to)
+      if (Number.isFinite(limit) && limit > 0) {
+        // The raised limit is run state, so it is folded from the event: a rebuilt run
+        // must not fall back to the pipeline definition's figure. The pipeline is copied
+        // rather than mutated, so the logged `run.started` record keeps its own object.
+        state.pipeline = {
+          ...state.pipeline,
+          budget: { ...state.pipeline?.budget, tokens: limit },
+        }
+        state.budget = { ...state.budget, limit }
+      }
+      break
+    }
     case EVENT.USER_MESSAGE: {
       const box = (state.inbox[entry.taskId] ??= [])
       if (!box.some(message => message.id === entry.messageId)) {
@@ -574,6 +588,43 @@ export function gateBlocked(state, input = {}) {
   return result([nextEvent(state)(EVENT.QUOTA_BLOCKED, {
     nodeId, reason, running: input.running ?? null, limit: input.limit ?? null, at: now(input),
   })], { accepted: false, blocked: true, reason })
+}
+
+// The run's own limit, read from its definition. A raise rewrites that figure in the fold
+// (see `budget.raised`), so one reader serves the meter, the question text and the next
+// raise, and the three can never disagree.
+export function limitOf(state) {
+  const configured = Number(state.pipeline?.budget?.tokens ?? 0)
+  return Number.isFinite(configured) && configured > 0 ? configured : 0
+}
+
+// Answering the budget question with the raise option: one step that records the answer,
+// doubles the limit and puts the run back to running. Only the run's own budget question
+// can take it, and only while the run is paused and the question is unanswered — so a
+// repeated click cannot double the limit twice.
+export const BUDGET_RAISE = 'raise the budget'
+
+export function raiseBudget(state, input = {}) {
+  const attentionId = String(input.attentionId ?? '')
+  const item = state.attention[attentionId]
+  if (item === undefined) fail('IllegalTransition', `Unknown attention "${attentionId}".`, { attentionId })
+  if (item.answered !== null) return result([], { accepted: false, reason: 'already-answered' })
+  if (item.reason !== 'budget') return result([], { accepted: false, reason: 'not-budget' })
+  const answer = String(input.answer ?? '').trim()
+  if (answer !== BUDGET_RAISE) return result([], { accepted: false, reason: 'not-raise' })
+  const options = Array.isArray(item.options) ? item.options : []
+  if (!options.includes(answer)) return result([], { accepted: false, reason: 'not-an-option' })
+  if (state.status !== 'paused') return result([], { accepted: false, reason: 'not-paused' })
+  const from = limitOf(state)
+  if (!(from > 0)) return result([], { accepted: false, reason: 'no-limit' })
+  const to = from * 2
+  const at = now(input)
+  const make = nextEvent(state)
+  return result([
+    make(EVENT.ATTENTION_ANSWERED, { attentionId, answer, at }),
+    make(EVENT.BUDGET_RAISED, { attentionId, nodeId: item.nodeId ?? null, from, to, at }),
+    make(EVENT.RUN_RESUMED, {}),
+  ], { accepted: true, attentionId, nodeId: item.nodeId ?? null, from, to })
 }
 
 // The run's token budget ran out: pause it and ask a person in one step. Both are events

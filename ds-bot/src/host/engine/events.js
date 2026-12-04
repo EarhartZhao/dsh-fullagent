@@ -30,6 +30,10 @@ export const EVENT = Object.freeze({
   QUOTA_RELEASED: 'quota.released',
   ATTENTION_RAISED: 'attention.raised',
   ATTENTION_ANSWERED: 'attention.answered',
+  // A person answered the budget question with "raise the budget": the run's own limit
+  // doubled. It is an event, not a field on the meter, because a rebuilt run must fold
+  // the same limit back instead of returning to the definition's figure.
+  BUDGET_RAISED: 'budget.raised',
   USER_MESSAGE: 'user.message',
   USER_DELIVERED: 'user.delivered',
   RECOVERY_TRUNCATED: 'recovery.truncated',

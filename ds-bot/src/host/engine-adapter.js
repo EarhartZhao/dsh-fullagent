@@ -1288,7 +1288,8 @@ export function createEngineAdapter({
   async function budgetDue() {
     const state = journal.state()
     if (state.status !== 'running') return false
-    const limit = Number(state.pipeline?.budget?.tokens ?? 0)
+    // A limit a person already raised wins over the definition's figure (see `limitOf`).
+    const limit = core.limitOf(state)
     if (!(limit > 0) || budgetSeats.size === 0) return false
     let used = 0
     let measured = false
@@ -1904,6 +1905,48 @@ export function createEngineAdapter({
     return { accepted: true, nodeId, taskId: produced.taskId, events: produced, view: sync() }
   }
 
+  // Why the raise was refused, in the words the person who clicked needs. A refusal
+  // writes nothing at all: the question stays open, so the same click can be made again
+  // once the run is in a state that allows it.
+  const BUDGET_RAISE_REFUSALS = {
+    'already-answered': 'That budget question is already answered; the limit is not raised twice.',
+    'not-paused': 'The run is not paused, so there is no budget question to raise.',
+    'not-budget': 'That question is not the run\'s budget question.',
+    'not-raise': 'That is not the raise answer.',
+    'not-an-option': 'That is not one of the budget question\'s own options.',
+    'no-limit': 'This run has no token limit to raise.',
+  }
+
+  // The person's answer to the budget question: double the limit and put the run back to
+  // running in one step, so both thresholds fire again on the new limit instead of the
+  // fuse staying held down for the rest of the run.
+  async function raiseBudgetAnswer(attentionId, answer) {
+    let produced
+    try {
+      produced = commit((snapshot) => core.raiseBudget(snapshot, { attentionId, answer, at: now() }))
+    } catch (error) {
+      if (error?.code === 'IllegalTransition') return { accepted: false, code: 'bot/refused', message: error.message }
+      throw error
+    }
+    if (produced.accepted === false) {
+      return { accepted: false, code: 'bot/refused', message: BUDGET_RAISE_REFUSALS[produced.reason] ?? `The budget question cannot be raised (${produced.reason}).` }
+    }
+    // A new limit is a new budget epoch: 80% reports and the 100% stop belong to it too.
+    budgetWarned = false
+    budgetStopped = false
+    log(`attention ${attentionId} answered: ${answer}; the token budget moved to ${produced.to} (was ${produced.from})`)
+    await runEffects(produced)
+    await pump.pump()
+    return {
+      accepted: true,
+      attentionId,
+      from: produced.from,
+      to: produced.to,
+      events: produced,
+      view: sync(),
+    }
+  }
+
   // Answer a question raised by an agent or an escalated review. It only records the
   // answer; a stale node that was held by that question becomes activatable, so the
   // pump runs once afterwards. Refusals are structured, never thrown at the caller.
@@ -1912,6 +1955,11 @@ export function createEngineAdapter({
     const text = String(answer ?? '').trim()
     if (id === '') return { accepted: false, code: 'bot/refused', message: 'answer needs an attentionId.' }
     if (text === '') return { accepted: false, code: 'bot/refused', message: 'answer needs a non-empty answer.' }
+    // The raise option on the budget question is not a recorded answer: it changes the
+    // run's limit and resumes it, so it takes its own action.
+    if (text === core.BUDGET_RAISE && journal.state().attention?.[id]?.reason === 'budget') {
+      return raiseBudgetAnswer(id, text)
+    }
     let produced
     try {
       produced = commit((snapshot) => core.answerAttention(snapshot, { attentionId: id, answer: text, at: now() }))
