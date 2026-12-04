@@ -723,7 +723,7 @@ M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker 
 | 枚举 | 含义 | 谁造成 |
 |---|---|---|
 | `human_gate` | 等人签 | gate |
-| `human_decision` | 等人做决定/授权 | task / conductor |
+| `human_decision` | 等人做决定/授权；**人打断的席位也用它**（配 `interrupted` 标记，见 §11.6） | task / conductor |
 | `upstream` | 上游未完成 | 依赖 |
 | `failed` | 执行失败待处置 | task |
 | `blocked_external` | 外部阻塞，自救不了 | 外部 |
@@ -750,7 +750,7 @@ M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker 
 
 ```js
 panel(state, { now }) -> {
-  head: { human: 2, blocked: 3, quota: 1, running: 9, workers: 1, budget: 0.41 | null },
+  head: { human: 2, blocked: 3, quota: 1, running: 9, workers: 1, interrupted: 0, budget: 0.41 | null },
   line: '等你处理 2 · 卡住 3 · 配额排队 1 · 在跑 9 · 预算 41%',
   groups: [{ id, title, count, tone, items: [{ nodeId, reason, waitingMs, downstream, at }] }],
   folds: [{ root: 'G1', blockedCount: 4, items: [nodeId…] }]
@@ -765,6 +765,7 @@ panel(state, { now }) -> {
 | 折叠 | `upstream` 同一根因只留一行，写"挡了 N 个"；`folds[].blockedCount` 是它挡住的节点数 |
 | tone | 含 `human_gate\|human_decision\|failed` → `red`；只有 `blocked_external\|quota\|stalled` → `yellow`；仅 `running` → `gray` |
 | 子 agent | `head.workers` 是子 agent 排队数；行文本带 `子agent排队 N`，只在 `N > 0` 时出现 |
+| 人打断 | `head.interrupted` 是被人打断的席位数；行文本带 `人打断 N`，与 agent 自己报的 blocked 分开计数 |
 | 等待时长 | `apply()` 在节点**每次状态变化**时写 `node.blockedAt = entry.at`（journal 给每条事件补 `at`，真机一定有）；`waitingMs = now - node.blockedAt`。节点**没有任何自己的时间戳**时 `blockedAt` 缺失，`waitingMs` 出 `null` 并排在组尾——**不许拿 `state.updatedAt` 或当前时间兜底**，那等于编造（真机已确认） |
 
 **验收**：20-Task fixture 断言 `line`、折叠数、排序、`tone`；闭眼测试 5 秒内说出"只有 G3 卡着，签了它 4 个节点会起来"。
@@ -813,6 +814,49 @@ panel(state, { now }) -> {
 **为什么折叠**：开机 `recoverEngines()` 会把每个有 run 目录的房间恢复成 engine，历史 run 会一直累积。不折叠的话总览会随使用时长无限增长，变成"终身档案"而不是"现在该看什么"。真机一例：25 个 run 折成 6 行，其中 20 条历史折成 1 行。
 
 **一句实话**：本进程没在驱动的 run，即使节点停在 active，也不会被本进程推进——所以标成「本进程未驱动」，**不许让它看起来像正在跑**。
+
+### 11.6 引擎级打断与席位可见性（P4）
+
+#### 打断单个席位
+
+入口：`goal-control { action:'interrupt', taskId, note? }`。**停掉该 task、节点转 blocked，run 继续**——人再用 `retry` / `recheck` 接手，不需要杀整条线。
+
+- **不新增事件 kind**：复用 `task.reported{reportKind:'blocked'}` + `node.rejected{release:true}`。语义本来就是「任务报告自己阻塞 + 节点拒收并释放名额」，人打断只是给了不同的 reason/evidence，没必要造第三种终止。
+- 节点 `blockedReason='human_decision'`，面板归「等你处理」组。
+
+**可辨识性（三处留痕，不许靠推断）**：
+
+| 位置 | 内容 |
+|---|---|
+| `task.reported.reason` | `interrupted by the user at <ISO> (task <id>): <note>` |
+| 事件 `evidence` | `{ interruptedBy:'human', at, taskId, note }` |
+| 节点与任务 | `interrupted: { by:'human', at }` |
+
+面板：`head.interrupted` 与 `line` 里的「人打断 N」。
+
+**人打断的 blocked 与 agent 自己报的 blocked 必须分得开**：前者进「等你处理」（`human_decision`），后者进「失败待处置」（`failed`）。这不是文案差异，是分组差异。
+
+**拒绝**：未知 task → `bot/not-found`；已结束 / 已 blocked / 第二次打断 → `IllegalTransition`。三种都**零事件**、名额不变。
+
+**打断 worker**：worker blocked、节点仍 `active`、父任务恰好一次 relay、worker 名额归还。
+
+**打断后 `retry`**：新 task、`attempt+1`、重新拿名额；旧 task 带 `interrupted` 留档。
+
+#### 席位可见性（方向 A）
+
+`view().tasks[]` 增：`sessionId`、`lastEventAt`、`lastText`、`interrupted`。
+
+- `lastText`：最近一条 assistant 文本，空白折叠成单行，≤240 字符（超出带 `…`）；**没说话是 `null`**，不许空串冒充；
+- `room.engine.tasks[]` 与 `view()` **一致**；
+- **硬边界**：只有摘要，**不含 messages / events 全文**——房间不许变成日志流。
+
+**为什么选 A 而不是「按 taskId 拉最近 N 条」**：后者要新开拉取入口和第二套权限判断，而 A 三个字段就能回答「这个席位刚说了什么」；更要紧的是一旦能点开看全文，人就会要求「能不能在里面回话」，那会把「不能插话」的门重新打开。A 守住摘要边界，代价是看不到全文——看全文去该 Bot 的任务面板，那里本来就是原文。
+
+**设计约束：席位一说话就刷新房间投影**，不要等下一个引擎事件。原因：长回合里可能几分钟没有引擎事件，`room.engine` 若只跟着引擎事件重建，房间会一直停在派单那一刻，用户看到的「他在干嘛」会一直空白（P4 真机抓到：`recordSaid` 改了 `said`/`heard` 却不 `sync()`）。刷新只对本 run 自己的席位生效——监听器能看到宿主里所有会话，不能为无关流量重建房间视图。
+
+#### 不能插话（已加断言）
+
+发给席位会话的消息被重定向到房间（无房间则到 Bot 自己的 chat），**席位收不到**。已有集成用例钉住「消息真实投递到哪个会话」，防止以后随手改 `ownThreadTarget` 把门打开。
 
 ---
 
