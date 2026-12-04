@@ -98,10 +98,12 @@
 | 层 | 实例 | 职责 | 生命周期 |
 |---|---|---|---|
 | Manager | 角色 Agent | 接 Task、验收、决定流转 | 长驻，跨 Run 复用 |
-| Task | Task Agent | `manager` 模式：管对话、拆 worker、验收；`worker` 模式：自己干 | 随节点建，随节点结束回收 |
+| Task | Task Agent | `manager` 模式：管对话、验收（**P2 起模式只影响 brief 措辞，不再决定能否拆 worker**）；`worker` 模式：自己干 | 随节点建，随节点结束回收 |
 | Executor | Worker | 干活 | 随拆解建，Task 结束回收 |
 
 > **v1 现实（M3 起）**：DSH 层仍然硬拒 task 内开 task（`bot-tasks.js:357-358`），但**嵌套不由 host 承担**：worker 由**引擎从房间会话派发**，父子关系只存在于事件（`task.spawned.parentTaskId`）。节点 `mode` 字段仍是 `worker` / `manager`，不是两套代码。
+
+**P2 起**：能否拆 worker 由节点 `kind === 'work'` 决定，`review` / `gate` 一律拒绝；`mode` 不再决定权限。代码里若还按 `mode === 'manager'` 判，就是旧口径。
 
 ### 4.2 配额
 
@@ -109,11 +111,28 @@
 |---|---|---|---|
 | 角色 Agent 同时持有 Task `T` | 20 | 30 | 每角色 |
 | 每 Task 的 Worker `W` | 4 | 8 | 每 Task |
-| 深度 `D` | 3 | 4 | 角色 → Task → Worker → 孙 |
+| 深度 `D` | **2**（P2 起） | 4 | 节点席位 1 → 子 agent 2 → 再拆拒；显式写 `depth: 3` 仍尊重 |
 | 全局同时调模型的轮次 | `clamp(物理核数, 4, 16)`（本机 8） | —— | **host 级**，所有 run 共享；超出按申请时刻 FIFO 排队 |
 | 每 Run token 预算 | 按项目定 | —— | 超支熔断（§4.6） |
 
 **host 级全局门（M4 修掉）**：pipeline 里的 `globalRunning` 降级为「该 run 自己的上限」，实际生效 = `min(run 上限, host 上限)`；host 上限默认 `clamp(物理核数, 4, 16)`，可由 `engineHost` 的 options 覆盖。M3b 之前这个门是**每 run 各算一份**——两个房间各 8 就是实际 16，跟"全局 8"不是一回事。host 进程重启后计数归零，但必须从「各 run 当前在跑的任务数」重建初始值，否则重启瞬间就会超限。
+
+**任务线（P1）**：宿主同时运行的**任务线**默认 **3** 条（`install({ maxLines })` 可覆盖）；**3 是并发任务线数，不是总任务数**。
+
+- `run.started` 有可选 `line`（缺省 = runId）与 `ownerBot`（缺省 `null`）；旧 run 缺这两个字段时按 `line = runId` 解释。
+- 超出时**排队不拒绝**：run 仍 `running`，节点停 pending，落 `quota.blocked{reason:'line-limit'}`；排队按 run `startedAt` FIFO；**不新增 run 状态、不新增事件 kind**。
+- 线名额只在「本进程在驱动它」或「它有非门禁节点要席位」时持有；否则让位——这样停在门禁、没人驱动的旧线不会锁死宿主。
+
+**子 agent 也占宿主名额（P2）**：key 是 `(runId, workerTaskId)`。
+
+- 名额不够时**先落 `task.spawned`**（task `queued` + `blockedReason='quota'`）、再写一条 `quota.blocked{taskId, reason:'host-limit'}`，**只推迟建会话**；拿到名额写 `QUOTA_RELEASED{taskId}` 清标记。这样重启不丢活，且与节点排队语义一致。
+- 归还路径六条：task report / `task.lost`（**丢失即重建时名额直接交接，不经过门**）/ 节点 stale / run 收尾 / `dispose()` / 重启 adopt。
+
+**宿主配额的环境变量**：
+
+| 变量 | 作用 | 取值顺序 / 非法值 |
+|---|---|---|
+| `DSH_BOT_ENGINE_RUNNING` | 宿主在跑 agent 会话上限 | `options.globalRunning` → 本变量 → `clamp(物理核数, 4, 16)`；`''` / 空白 / 非数字 / `0` / 负数 / `NaN` 一律回落默认，**绝不算成 0 或 NaN** |
 
 **会话总数公式**（v1.1 修正：原文的 606/1626 只在特定假设下成立）：
 
@@ -679,7 +698,7 @@ M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker 
 
 ```js
 panel(state, { now }) -> {
-  head: { human: 2, blocked: 3, quota: 1, running: 9, budget: 0.41 | null },
+  head: { human: 2, blocked: 3, quota: 1, running: 9, workers: 1, budget: 0.41 | null },
   line: '等你处理 2 · 卡住 3 · 配额排队 1 · 在跑 9 · 预算 41%',
   groups: [{ id, title, count, tone, items: [{ nodeId, reason, waitingMs, downstream, at }] }],
   folds: [{ root: 'G1', blockedCount: 4, items: [nodeId…] }]
@@ -693,6 +712,7 @@ panel(state, { now }) -> {
 | 排序 | 组内按 `waitingMs × (1 + downstream)` 降序，同分按 `nodeId` 字典序，保证可复现 |
 | 折叠 | `upstream` 同一根因只留一行，写"挡了 N 个"；`folds[].blockedCount` 是它挡住的节点数 |
 | tone | 含 `human_gate\|human_decision\|failed` → `red`；只有 `blocked_external\|quota\|stalled` → `yellow`；仅 `running` → `gray` |
+| 子 agent | `head.workers` 是子 agent 排队数；行文本带 `子agent排队 N`，只在 `N > 0` 时出现 |
 | 等待时长 | `apply()` 在节点**每次状态变化**时写 `node.blockedAt = entry.at`（journal 给每条事件补 `at`，真机一定有）；`waitingMs = now - node.blockedAt`。节点**没有任何自己的时间戳**时 `blockedAt` 缺失，`waitingMs` 出 `null` 并排在组尾——**不许拿 `state.updatedAt` 或当前时间兜底**，那等于编造（真机已确认） |
 
 **验收**：20-Task fixture 断言 `line`、折叠数、排序、`tone`；闭眼测试 5 秒内说出"只有 G3 卡着，签了它 4 个节点会起来"。
@@ -708,10 +728,17 @@ panel(state, { now }) -> {
 - 空宿主返回「没有进行中的 run」，不是报错；
 - **只读**：不触发 pump、不改任何状态。
 
-**数据层不丢信息**：`rows` 返回**全部** run，每行带 `driven` 与 `open`：
+**数据层不丢信息**：`rows` 返回**全部** run，每行带：
 
 - `driven`：本进程是否在驱动，取自 adapter 的 active 标记——**只有派单成功或收到该 run 事件才为真**；
-- `open`：该 run 未答复 attention 的条数。
+- `open`：该 run 未答复 attention 的条数；
+- `taskLine`：任务线 id（P1，缺省 = runId）；
+- `panelLine`：给人看的行标签；
+- `ownerBot`：这条线的发起 Bot（缺省 `null`）；
+- `queued` / `queuePosition`：是否在等任务线名额、排第几位；
+- `workers`：子 agent 排队数。
+
+**`taskLine` 与 `panelLine` 是两个字段**——早期那个一物二用的 `line` 已删除。
 
 **渲染（`text`）分两段**：
 
@@ -722,7 +749,8 @@ panel(state, { now }) -> {
 
 - `running` 且 `driven === false` 显示 `进行中（本进程未驱动）`；
 - 头部摘要按**全部** run 计数，不是按列出来的那几行；
-- 行尾补充：`open > 0` 且该 run 自己的摘要里**没有**体现「等你处理」时，补 `· 待答复 N`；已体现就不重复——同一件事不说两遍。
+- 行尾补充：`open > 0` 且该 run 自己的摘要里**没有**体现「等你处理」时，补 `· 待答复 N`；已体现就不重复——同一件事不说两遍；
+- 排队中的 run 行文本带 `任务线排队（第 N 位）`。
 
 真机示例（该 run 已暂停、预算耗尽，节点已 passed 所以单 run 面板的 `human` 是 0）：
 
@@ -810,6 +838,7 @@ timer(deadline)─┘
 | 投递 | 推送、送达确认、重试 |
 | 检测丢失 | session 不存在 → `task.lost` |
 | 驱动 | 持有单飞 pump |
+| 启动入口 | HTTP `engine-start` 接受可选 `line` / `ownerBot`，trim 后透传；空白当没传；非字符串或超 200 字符**结构化拒绝且不建 adapter** |
 
 ### 12.5 seam 测试
 
@@ -819,8 +848,8 @@ timer(deadline)─┘
 
 **DSH 仍不允许 task 内开 task，我们不放开它**：worker 由引擎从**房间会话**派发，父子关系只存在事件里（`task.spawned.parentTaskId`）。M1/M2 的收报、重建、丢失检测、配额全部复用，不建第二套。
 
-1. **申请入口**：Task Agent 不直接拥有 `startTask`，用 `worker_spawn({ title, brief })`；该工具**只在引擎驱动的 task 会话里可见**（Bot 自己的会话里没有）。另有 `worker_list()` 只读投影，返回自己的 worker 与剩余名额——不是第二真相源。
-2. **深度**：`depth = parent.depth + 1`，要求 `<= quota.depth`；越限 `DepthExceeded`，一条事件都不写。
+1. **申请入口**：Task Agent 不直接拥有 `startTask`，用 `worker_spawn({ title, brief })`；该工具**只在引擎驱动的 task 会话里可见**（Bot 自己的会话里没有）。另有 `worker_list()` 只读投影，返回自己的 worker 与剩余名额——不是第二真相源。**P2 起允许条件是节点 `kind === 'work'`；`review` / `gate` 拒绝；`mode` 只影响 brief 措辞，不再决定权限。**
+2. **深度**：`quota.depth` **缺省 2**（P2 起）；`depth = parent.depth + 1`，要求 `<= quota.depth`；越限 `DepthExceeded`，一条事件都不写。**显式写 `depth: 3` 仍尊重**——`parse()` 把缺省烘进冻结定义，只改缺省才不会让旧 run 的重放结果变化。
 3. **名额**：每个 Task 的 worker 上限 `workersPerTask`，达上限 `WorkerLimitExceeded`，同样不写事件。占额集合 = `queued | working | lost`；**任何 report（ready/failed/blocked/handback/attention）即释放**；`task.lost` **不减**、`task.rebuilt` **不加**（一进一出抵消）。
    - 报告即释放：worker 的 report 就是它的终点，没有事件会把 worker 变成 `done`；按"reported 占额"执行会让父任务永远满额。
    - lost 不释放：它还等着重建，此刻减额会让父任务多派一个，重建回来 `+1` 就击穿上限。
@@ -934,7 +963,7 @@ M1 前不改 `goals.js`（除方案 A 的只读适配）。
 
 | # | 风险 | 影响 | 缓解 |
 |---|---|---|---|
-| R1 | 三层嵌套被硬禁 | 高 | M3 改 host；M1–M2 用 `worker` 模式 |
+| R1 | 三层嵌套被硬禁 | 高 | 方案 A：引擎从房间会话派发，不动 host 守卫（§12.6） |
 | R2 | 子 agent 权限软隔离 | 中 | 产物端校验兜底；M3 沙箱 |
 | R3 | 606 会话 token 成本 | 高 | 全局门 + 预算熔断 + 摘要渲染 |
 | R4 | 方案 A 动 `goals.js` | 中 | 先只读适配；guard 禁 `group_goal` |
@@ -943,6 +972,8 @@ M1 前不改 `goals.js`（除方案 A 的只读适配）。
 | R7 | 门禁长期无人签 | 中 | 超时提醒；可暂停不阻塞其他分支 |
 | R8 | 覆盖表与测试漂移 | 中 | 覆盖表由测试生成 |
 | R9 | 事件命名/API 形态二义 | 中 | §5.1、§6.2 已定稿，测试按此改 |
+
+**已知技术债（如实登记，先不修）**：task 状态**没有** `queued → working` 的迁移——引擎里只有读 `'working'` 的地方、没有写它的地方，所以面板上"正在跑的任务"显示的仍是 `queued`。这是 M1 遗留，修它要动状态机和一批断言，单独收。
 
 ---
 
@@ -956,9 +987,11 @@ M1 前不改 `goals.js`（除方案 A 的只读适配）。
 | 2 | 全局轮次门初值 8 / 12 / 16 | 先 8，压测后调 |
 | 3 | G5 是否可选默认关 | **可选默认关** |
 | 4 | MVP 是否接受两层 | **接受**（嵌套进 M3） |
-| 5 | 深度默认 3 / 4 | 3，上限 4 |
+| 5 | 深度默认 3 / 4 | 3，上限 4（**P2 已改缺省为 2**，见下） |
 | 6 | 事件命名以文档为准、测试改名 | **是**（改动是字符串常量） |
 | 7 | `path` 用 task id 链 | **是** |
+
+**2026-12-04 修正（P2）**：子 agent 深度**缺省 2**（节点席位 1 → 子 agent 2 → 再拆拒），上限仍是 4；**显式写 `depth: 3` 仍尊重**——`parse()` 把缺省烘进冻结定义，只改缺省才不会让旧 run 的重放结果变化。
 
 ---
 
