@@ -110,14 +110,22 @@ test('[I5] 重启恢复：dispose 后同一目录重建 adapter，状态与视�
   await adapter.onGoalControl({ action: 'approve', gateId: 'G1', note: '范围可以', bound: card.bound })
   await adapter.pump()
   const before = adapter.view()
+  assert.equal(before.driven, true, '正在跑的 adapter 是本进程驱动的')
   const eventsBefore = w.known().length
   adapter.dispose()
 
   const host = createFakeHost({ dir: w.dir })
   const again = createEngineAdapter({ rt: host.rt, room: host.room, pipeline: def, dir: w.dir, gateTimeoutMs: 0 })
-  assert.deepEqual(again.view(), before, '重启后视图必须与重启前一致')
+  // `driven` is process-local: the restarted adapter has not dispatched anything yet.
+  const { driven: drivenAfter, ...rest } = again.view()
+  const { driven: drivenBefore, ...beforeRest } = before
+  assert.equal(drivenBefore, true)
+  assert.equal(drivenAfter, false, '新进程还没驱动过这个 run')
+  assert.deepEqual(rest, beforeRest, '重启后视图（除 driven 外）必须与重启前一致')
   await again.pump()
-  assert.deepEqual(again.view(), before, '重启再 pump 不得重复派单或改动状态')
+  const { driven: drivenPumped, ...pumpedRest } = again.view()
+  assert.deepEqual(pumpedRest, beforeRest, '重启再 pump 不得重复派单或改动状态')
+  assert.equal(drivenPumped, false, 'pump 不派单就不该把 driven 点亮')
   assert.equal(w.known().length, eventsBefore, '没有新事实就不该写新事件')
   again.dispose()
 })
