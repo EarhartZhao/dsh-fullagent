@@ -1715,6 +1715,9 @@ export function createEngineAdapter({
   }
   function recordSaid(sessionId, event) {
     if (typeof sessionId !== 'string' || sessionId === '') return
+    // Only this run's own seats: the listener sees every session in the host, and the room
+    // materialization must not be rebuilt for unrelated traffic.
+    if (!budgetSeats.has(sessionId)) return
     heard.set(sessionId, now())
     if (heard.size > BUDGET_MAX_SESSIONS) {
       for (const key of heard.keys()) if (!budgetSeats.has(key) && key !== sessionId) { heard.delete(key); break }
@@ -1730,6 +1733,9 @@ export function createEngineAdapter({
     if (said.size > BUDGET_MAX_SESSIONS) {
       for (const key of said.keys()) if (!budgetSeats.has(key) && key !== sessionId) { said.delete(key); break }
     }
+    // The room panel renders `room.engine`, so a new caption has to land there without
+    // waiting for the next engine event (a long turn may produce none for minutes).
+    sync()
   }
 
   const unsubscribeUsage = typeof rt?.ctx?.on === 'function'
