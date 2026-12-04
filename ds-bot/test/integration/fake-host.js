@@ -36,7 +36,7 @@ export const DEFAULT_BOTS = Object.freeze([
   { id: 'bot-dev', name: 'dev' },
 ])
 
-export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, rooms, tokenUsage, sessionLog }) {
+export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, rooms }) {
   const team = bots.map(bot => ({ ...bot }))
   const byId = new Map(team.map(bot => [bot.id, bot]))
   // A group that was just created: no `sessions` map and no `seen` map yet, only its
@@ -54,50 +54,19 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, room
   const logs = []
   const warnings = []
   const listeners = new Set()
-  // sessionId -> the durable log this fake serves (see `sessionLog` / `tokenUsage`).
-  const durableLogs = new Map()
-  const logOf = (sessionId) => {
-    if (sessionLog !== undefined) return sessionLog(sessionId) ?? []
-    if (tokenUsage === undefined) return []
-    const raw = tokenUsage(sessionId)
-    if (raw === undefined) return []
-    // `tokenUsage` may report the projection shape (a number or an object of names);
-    // the durable log carries provider buckets, so the figure is normalized here.
-    const value = typeof raw === 'number'
-      ? raw
-      : Number(raw?.totalTokens ?? raw?.total ?? raw?.used ?? raw?.input ?? 0)
-    const entry = durableLogs.get(sessionId)
-      ?? { events: [{ type: 'session', seq: 0, data: { id: sessionId } }], value: 0, seq: 0 }
-    if (value !== entry.value) {
-      // A cumulative figure the test moved forward: the log gains the increment, so a
-      // fold over the whole log adds up to the figure the projection would report.
-      entry.seq += 1
-      entry.events.push({
-        type: 'assistant/message',
-        seq: entry.seq,
-        data: { turn: 1, step: entry.seq, usage: { inputTokens: value - entry.value, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } },
-      })
-      entry.value = value
-    }
-    durableLogs.set(sessionId, entry)
-    return entry.events
+  // The host's session event bus: the engine meters the token budget from it. `emitSession`
+  // is how a test makes one session append an event, as the host does during a turn.
+  const bus = new Map()
+  const ctx = {
+    on(name, listener) {
+      const set = bus.get(name) ?? new Set()
+      set.add(listener)
+      bus.set(name, set)
+      return () => set.delete(listener)
+    },
+    get: () => undefined,
   }
   let count = 0
-  // The durable session log the budget folds (M4): a read handle over the events
-  // `logOf` serves, so an incremental reader sees only what it has not consumed yet.
-  const persistence = {
-    async open(sessionId) {
-      return {
-        id: sessionId,
-        header: { id: sessionId },
-        async read(offset = 0, length = Number.MAX_SAFE_INTEGER) {
-          const events = logOf(sessionId).filter(event => event.seq >= offset).slice(0, length)
-          return { events, eventState: {} }
-        },
-        async close() {},
-      }
-    },
-  }
   const rt = {
     // Same signature bot-tasks.js exposes: (fromSessionId, {title, brief, workdir}, exec).
     async startTask(fromSessionId, options = {}) {
@@ -118,24 +87,9 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, room
     async deliver(payload) { delivered.push(payload) },
     // What recover() asks when a restart decides whether a dispatch is still alive.
     taskById: id => tasks.find(task => task.id === id),
-    // M4 budget: token usage is read from the session's durable log, the same place the
-    // host keeps it. A test that wants one exact event sequence supplies
-    // `sessionLog(sessionId)`; one that only moves `tokenUsage` gets a growing log of
-    // deltas, so the folded total equals the value it reports.
+    // A run recovered from the seat map resolves its session; nothing of the run drives it.
     resolveAgent: async sessionId => ({ id: sessionId, session: { id: sessionId } }),
-    ctx: {
-      get: (name) => {
-        if (name === 'sessionProjections' && tokenUsage !== undefined) {
-          return {
-            snapshot: (agent) => {
-              const value = tokenUsage(agent?.session?.id ?? agent?.id)
-              return value === undefined ? {} : { tokenUsage: value }
-            },
-          }
-        }
-        return name === 'sessionPersistence' ? persistence : undefined
-      },
-    },
+    ctx,
     // The engine attaches worker_spawn/worker_list to the sessions that may spawn.
     async attachWorkerTools(sessionId) { attached.push(sessionId) },
     // M3b: an engine task session is pinned to a preset. The host channel is the
@@ -172,6 +126,8 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, room
   return {
     rt, room, rooms: roomList, tasks, attached, presets, delivered, notifications, logs, warnings,
     emitTask: event => Promise.all([...listeners].map(listener => listener({ roomId: room.id, ...event }))),
+    // One session appends one event: `('session-1', { type: 'assistant/message', data: {…} })`.
+    emitSession: (sessionId, event) => Promise.all([...(bus.get('session/event') ?? [])].map(listener => listener({ id: sessionId }, event))),
   }
 }
 
