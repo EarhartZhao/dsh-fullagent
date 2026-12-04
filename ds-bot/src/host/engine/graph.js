@@ -147,6 +147,12 @@ export function parse(def) {
     depth: Number.isInteger(quotaInput.depth) ? quotaInput.depth : DEFAULT_QUOTA.depth,
     globalRunning: Number.isInteger(quotaInput.globalRunning) ? quotaInput.globalRunning : DEFAULT_QUOTA.globalRunning,
   }
+  // A run-wide token budget. A missing or non-positive number means "no limit": the
+  // engine never invents a ceiling a definition did not set.
+  const budgetInput = def.budget ?? {}
+  const budget = Number.isFinite(budgetInput.tokens) && budgetInput.tokens > 0
+    ? { tokens: Math.floor(budgetInput.tokens) }
+    : undefined
   const dialogInput = def.dialog ?? {}
   const dialog = {
     pairLimit: Number.isInteger(dialogInput.pairLimit) ? dialogInput.pairLimit : 20,
@@ -301,6 +307,7 @@ export function parse(def) {
     policyVersion: def.policyVersion === undefined ? Number.isInteger(def.version) ? def.version : 1 : Number(def.policyVersion),
     quota,
     dialog,
+    ...(budget === undefined ? {} : { budget }),
     dodRegistry,
     forbiddenRegistry,
     gates: nodes.filter(node => node.kind === 'gate').map(node => node.id),

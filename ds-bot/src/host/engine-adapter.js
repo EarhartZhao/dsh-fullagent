@@ -255,6 +255,11 @@ export function createEngineAdapter({
   } catch {
     // no map yet, or a torn file: dispatch writes the file again on the next task
   }
+  // The sessions the budget meter sums. Seeded from the restored map so a run recovered
+  // in this process still sees the usage its seats already spent.
+  const budgetSeats = new Set(
+    [...dispatched.values()].map(mapping => mapping?.sessionId).filter(id => typeof id === 'string' && id !== ''),
+  )
   // Engine task id -> a dispatch that failed and waits for its backoff slot.
   const retryFile = join(runDir, 'retries.json')
   const retries = new Map()
@@ -635,6 +640,7 @@ export function createEngineAdapter({
     }
     const rtTaskId = started?.task?.id ?? started?.id ?? started
     const nextSessionId = started?.sessionId ?? sessionId
+    budgetSeats.add(nextSessionId)
     await applyTaskSandbox(node, effect.taskId, nextSessionId)
     // A continuation or a rebuild replaces the seat for the same engine task. The
     // replaced host ids are retired so their late events cannot report for the new one.
@@ -1056,6 +1062,187 @@ export function createEngineAdapter({
     return journal.commit(build)
   }
 
+  // ---- host-wide gate (M4) -----------------------------------------------------
+  // The run id keys the host counter: the room is stable across restarts, while a run
+  // of the same pipeline may be replayed. Without a gate (a seam harness) the engine
+  // behaves as before: one run, its own limit.
+  const gateKey = () => String(room?.id ?? journal.state()?.runId ?? 'run')
+
+  // Does this node occupy a host slot right now? An active node whose task died no
+  // longer does: its seat is gone and its next attempt asks again.
+  function nodeHoldsSlot(state, node) {
+    if (node === undefined || node.kind === 'gate' || node.status !== 'active') return false
+    const task = node.taskId === undefined ? undefined : state.tasks?.[node.taskId]
+    if (task === undefined) return true
+    return !['lost', 'failed', 'handback', 'stale', 'done', 'reported'].includes(task.status)
+  }
+
+  // Could this node take a slot? An active node holds or wants one; a node that is about
+  // to start needs one. A node waiting for an upstream or for a person wants nothing.
+  function slotWanted(state, node) {
+    if (node === undefined || node.kind === 'gate') return false
+    if (node.status === 'active') return nodeHoldsSlot(state, node)
+    if (!['pending', 'stale', 'changes_requested'].includes(node.status)) return false
+    if ((node.needs ?? []).some(need => state.nodes?.[need]?.status !== 'passed')) return false
+    return !Object.values(state.attention ?? {}).some(item => item.answered === null && item.nodeId === node.id)
+  }
+
+  // Slots follow the journals, not the bookkeeping: a node that finished (or whose task
+  // died) gives its slot back with a QUOTA_RELEASED event, and a node recorded as active
+  // when the count was rebuilt takes its own slot back. Requests whose node can no longer
+  // start are dropped so they cannot hold the FIFO head.
+  async function reconcileSlots() {
+    const gate = rt?.engineGate
+    if (gate === undefined || typeof gate.acquire !== 'function') return false
+    const state = journal.state()
+    const runId = gateKey()
+    let changed = false
+    for (const node of Object.values(state.nodes ?? {})) {
+      if (node.kind === 'gate') continue
+      const held = gate.holds?.(runId, node.id) === true
+      const queued = gate.queued?.(runId, node.id) === true
+      const wanted = slotWanted(state, node)
+      if (held && !wanted) {
+        gate.release(runId, node.id)
+        // `quota.released` has existed in the event table since M1 and was never emitted;
+        // the audit wants the moment a slot went back.
+        commit(() => [{ kind: EVENT.QUOTA_RELEASED, nodeId: node.id, at: now() }])
+        changed = true
+        continue
+      }
+      if (queued && !wanted) {
+        gate.forget?.(runId, node.id)
+        changed = true
+        continue
+      }
+      if (!held && !queued && node.status === 'active' && wanted) {
+        gate.adopt?.(runId, node.id)
+        changed = true
+      }
+    }
+    if (state.status !== 'running') {
+      // A paused, failed or completed run holds nothing: the host is free for the rest.
+      if ((gate.releaseRun?.(runId) ?? 0) > 0) changed = true
+    }
+    return changed
+  }
+
+  // ---- token budget (M4) --------------------------------------------------------
+  // The host's per-session projection is the only trusted source: an agent's own claim
+  // is never used. The figure is a meter read from the sessions, not a run fact, so it
+  // lives on the live state object and starts over when the run is rebuilt.
+  const BUDGET_WARN_RATIO = 0.8
+  // Last reading per session, so a pass only asks the host again about sessions that can
+  // still be spending. A finished seat keeps its last figure instead of being re-read on
+  // every pass for ever.
+  const budgetReadings = new Map()
+  let budgetWarned = false
+  let budgetStopped = false
+
+  // A reading may be a plain number or any of the names a projection uses. An explicit
+  // total wins; the four DSH components are summed only when no total is given, so a
+  // value is never counted twice.
+  function tokensOf(usage) {
+    if (typeof usage === 'number') return Number.isFinite(usage) ? usage : undefined
+    if (usage === null || typeof usage !== 'object') return undefined
+    for (const key of ['totalTokens', 'total', 'used']) {
+      if (Number.isFinite(usage[key])) return usage[key]
+    }
+    const parts = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+    if (parts.some(key => Number.isFinite(usage[key]))) {
+      return parts.reduce((sum, key) => sum + (Number.isFinite(usage[key]) ? usage[key] : 0), 0)
+    }
+    if (Number.isFinite(usage.input) || Number.isFinite(usage.output)) {
+      return (Number.isFinite(usage.input) ? usage.input : 0) + (Number.isFinite(usage.output) ? usage.output : 0)
+    }
+    return undefined
+  }
+
+  async function tokenUsageOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    const projections = rt?.ctx?.get?.('sessionProjections')
+    if (projections === undefined || typeof projections.snapshot !== 'function') return undefined
+    let agent
+    try {
+      const maybe = typeof rt?.resolveAgent === 'function' ? rt.resolveAgent(sessionId) : undefined
+      agent = maybe?.then === undefined ? maybe : await maybe
+    } catch {
+      return undefined
+    }
+    const session = agent?.session ?? agent
+    if (session === undefined || session === null) return undefined
+    try {
+      const snap = projections.snapshot(session, ['tokenUsage'])
+      const values = snap?.values ?? snap ?? {}
+      return tokensOf(values.tokenUsage)
+    } catch {
+      return undefined
+    }
+  }
+
+  function budgetNodeOf(state) {
+    const nodes = (state.nodeOrder ?? []).map(id => state.nodes[id]).filter(Boolean)
+    const running = nodes.find(node => node.status === 'active' && node.kind !== 'gate')
+    return (running ?? nodes.find(node => node.kind !== 'gate') ?? nodes[0])?.id
+  }
+
+  // 80% is a report nobody has to answer; 100% pauses the run and asks a person once.
+  // A missing projection reading keeps the budget unknown — no figure is invented.
+  async function budgetDue() {
+    const state = journal.state()
+    if (state.status !== 'running') return false
+    const limit = Number(state.pipeline?.budget?.tokens ?? 0)
+    if (!(limit > 0) || budgetSeats.size === 0) return false
+    const live = new Set()
+    for (const [taskId, mapping] of dispatched) {
+      const task = state.tasks[taskId]
+      if (task !== undefined && ['queued', 'working', 'blocked'].includes(task.status) && typeof mapping.sessionId === 'string') {
+        live.add(mapping.sessionId)
+      }
+    }
+    let used = 0
+    let measured = false
+    for (const sessionId of budgetSeats) {
+      if (!live.has(sessionId) && budgetReadings.has(sessionId)) {
+        measured = true
+        used += budgetReadings.get(sessionId)
+        continue
+      }
+      const value = await tokenUsageOf(sessionId)
+      if (value === undefined) continue
+      budgetReadings.set(sessionId, value)
+      measured = true
+      used += value
+    }
+    if (!measured) return false
+    state.budget = { used, limit }
+    const ratio = used / limit
+    let changed = false
+    if (ratio >= BUDGET_WARN_RATIO && !budgetWarned) {
+      budgetWarned = true
+      log(`run ${state.runId} token budget at ${Math.round(ratio * 100)}% (${used}/${limit})`)
+      notifyUser(`Run ${state.runId} 的 token 预算已用 ${Math.round(ratio * 100)}%（${used}/${limit}）。`)
+      changed = true
+    }
+    if (ratio >= 1 && !budgetStopped) {
+      const nodeId = budgetNodeOf(state)
+      if (nodeId !== undefined) {
+        budgetStopped = true
+        const produced = commit((snapshot) => core.budgetStop(snapshot, {
+          nodeId,
+          question: `Run ${state.runId} 的 token 预算已用尽（${used}/${limit}）。加预算继续，还是停掉这个 run？`,
+          options: ['raise the budget', 'stop the run'],
+          at: now(),
+        }))
+        if (produced.length > 0) {
+          await runEffects(produced)
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
   // A run has no separate closing step: once every node passed and nothing is in flight,
   // the pump completes it. Completion is one-way — `core.complete` only accepts a running
   // run, so a run that ended stays ended; a later rework of one of its nodes starts from a
@@ -1089,8 +1276,11 @@ export function createEngineAdapter({
   // runs another pass.
   async function step() {
     let progress = false
+    // Slots are reconciled before anything starts or stops: a finished node must give its
+    // host slot back even when its run is pausing, and a paused run holds none.
+    if (await reconcileSlots()) progress = true
     const state = journal.state()
-    if (state.status !== 'running') return false
+    if (state.status !== 'running') return progress
     if (await retryDue()) return true
     if (await stallDue()) return true
     const reopened = core.verifyBindings(state)
@@ -1101,20 +1291,49 @@ export function createEngineAdapter({
     }
     let guard = 0
     while (guard++ < MAX_ACTIVATE_PER_STEP) {
-      const ready = core.ready(state)
+      // Nodes queued by the shared gate are retried on every pass: the release that frees
+      // their slot happens in another run, and the gate decides whose turn it is.
+      const ready = core.ready(state, { includeQuota: true })
       if (ready.length === 0) break
       let activated = false
       for (const nodeId of ready) {
+        const node = state.nodes[nodeId]
+        const gate = rt?.engineGate
+        // The host slot is taken before the node starts. A refusal leaves the node
+        // pending and records when it first asked, so releases serve the oldest request.
+        if (gate !== undefined && typeof gate.acquire === 'function' && node?.kind !== 'gate') {
+          const verdict = gate.acquire(gateKey(), nodeId, node?.blockedAt ?? now())
+          if (verdict.ok === false) {
+            if (node.blockedReason !== 'quota') {
+              const blocked = commit((snapshot) => core.gateBlocked(snapshot, {
+                nodeId, reason: 'host-limit', running: verdict.running, limit: verdict.limit, at: now(),
+              }))
+              if (blocked.length > 0) {
+                await runEffects(blocked)
+                progress = true
+              }
+            }
+            continue
+          }
+        }
         let produced
         try {
           produced = core.activate(state, nodeId)
         } catch (error) {
+          gate?.release?.(gateKey(), nodeId)
           log(`activating ${nodeId} failed: ${error?.message ?? error}`)
           continue
         }
-        if (produced.accepted === false) break
+        if (produced.accepted === false) {
+          // The run's own quota refused after the host admitted it: give the slot back.
+          gate?.release?.(gateKey(), nodeId)
+          break
+        }
         const written = commit(() => produced)
-        if (written.length === 0) continue
+        if (written.length === 0) {
+          gate?.release?.(gateKey(), nodeId)
+          continue
+        }
         progress = true
         activated = true
         await runEffects(written)
@@ -1124,6 +1343,7 @@ export function createEngineAdapter({
     gateTimeoutsDue()
     noticeGateChanges()
     if (await finishDue()) progress = true
+    if (await budgetDue()) progress = true
     return progress
   }
 
@@ -1811,6 +2031,7 @@ export function createEngineAdapter({
     },
     dispose: () => {
       pump.dispose()
+      rt?.engineGate?.releaseRun?.(gateKey())
       unsubscribe?.()
       if (rt?.engines instanceof Map && room?.id !== undefined && rt.engines.get(room.id) === adapter) rt.engines.delete(room.id)
     },
