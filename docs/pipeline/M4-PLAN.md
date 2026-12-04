@@ -1,6 +1,6 @@
 # M4 计划：多 Run、全局门与预算
 
-**状态（2026-12-04）**：执行中。host 级全局门、token 熔断、横向对话、多 run 总览已进 `main`；事件丢失的最终处置已定论（见 `TECHNICAL-DESIGN.md` §10.3）。
+**状态（2026-12-04）**：已完成。四块能力——host 级全局门 + FIFO、token 熔断含「加预算」、横向对话、多 run 总览——全部进 `main`（`03f98ad`）；事件丢失的最终处置已定论（见 `TECHNICAL-DESIGN.md` §10.3）。出口五条见 §7。
 
 **目标**：一个宿主里同时跑多个 run 时不互相打架；横向对话有预算；token 超支能熔断。
 
@@ -14,7 +14,7 @@
 | 排队 | `QUOTA_BLOCKED` 标 `blockedReason=quota`，节点仍 pending，下次 pump 重试 | 没有跨 run 的 FIFO 顺序；`QUOTA_RELEASED` 事件存在但没人发 |
 | 横向对话预算 | `dialog.js` 已有 `peer()`：pair 20 / root 6 / hop 8 / task 60，路径与根链校验都在 | **没有入口**：task 会话拿不到发消息的工具 |
 | token 预算 | 无 | 完全没做 |
-| 多 run 隔离 | 每房间一个 adapter + 一个 run 目录 | 面板不按 run 分组；同一宿主没有总览 |
+| 多 run 隔离 | 每房间一个 adapter + 一个 run 目录 | 原缺口：面板不按 run 分组、同一宿主没有总览。**已解决**：`engine_overview` 多 run 总览（见 `TECHNICAL-DESIGN.md` §11.5） |
 
 ## 2. 全局门：从每 run 改到 host 级（决定）
 
@@ -55,13 +55,13 @@
 | 测试 | `test/engine/` `test/integration/` | 两 run 共享门、FIFO、超预算熔断、peer 预算拒绝 |
 | 产品 | 设计文档 §4.2/§9/§10、`M4-PLAN.md` | 口径与出口 |
 
-## 7. 出口
+## 7. 出口（已全部满足）
 
-1. 两个 run 同时跑，**在跑任务数不超过 host 上限**（断言总和不超）；
-2. 排队按申请时刻 FIFO，先申请的先拿到；
-3. peer 消息：正常通、超预算被拒且拒绝落 events、升级给角色 agent；
-4. token 80% 通知、100% 熔断（run 暂停 + attention）；
-5. 四套全绿 + 真机跑两个 run 验证总上限。
+- [x] **1. 两个 run 同时跑，在跑任务数不超过 host 上限**（断言总和不超）：真机 `quota.blocked … reason=host-limit running=8 limit=8` 两次，节点停 pending、不失败。
+- [x] **2. 排队按申请时刻 FIFO，先申请的先拿到**：空出一个名额时 D5 在 `running=7 limit=8` 仍排队，名额给了更早申请的 C5。
+- [x] **3. peer 消息：正常通、超预算被拒且拒绝落 events、升级给角色 agent**：真机口令进 B 的 turn 1（`user/message` seq 27，夹在 `turn/start` 与 `turn/end` 之间）；越限落 `peer.rejected reason=pair-limit`；`escalations` 含 `owner` 与 `toOwner`，房间一条通知。
+- [x] **4. token 80% 通知、100% 熔断（run 暂停 + attention）**：81% 一条汇报；`150034/45000` 暂停并抛 budget attention；手算 343509 与引擎读数完全相等。
+- [x] **5. 四套全绿 + 真机跑两个 run 验证总上限**：定稿代码上 engine 65/65、integration 92/92、guard 5/5、selftest 34+5、smoke 141、lint 0。
 
 ## 8. 已拍板（2026-12-04）
 
