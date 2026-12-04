@@ -161,8 +161,36 @@ export function validateEnginePaths(room, options = {}) {
   return undefined
 }
 
+// `line` and `ownerBot` may come from the HTTP entry, which is how the main agent names
+// the line it builds. Both are optional and are only carried down: this layer never fills
+// one in on its own, and it never decides whether another line may start — that is the
+// engine's counter, not a request check.
+export const MAX_TASK_LINE_FIELD = 200
+
+function taskLineRefusal(body) {
+  for (const field of ['line', 'ownerBot']) {
+    const value = body?.[field]
+    if (value === undefined || value === null) continue
+    if (typeof value !== 'string') return `"${field}" must be a string.`
+    if (value.trim().length > MAX_TASK_LINE_FIELD) return `"${field}" is longer than ${MAX_TASK_LINE_FIELD} characters.`
+  }
+  return undefined
+}
+
+// What the caller said about the line, trimmed, with nothing invented here: an absent or
+// blank field stays absent, so the engine's own default (`line = runId`, no owner) applies.
+export function taskLineInput(body = {}) {
+  const pick = field => {
+    const value = body?.[field]
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+  }
+  return { line: pick('line'), ownerBot: pick('ownerBot') }
+}
+
 // The HTTP entry also carries the definition, so it gets the graph check as well.
 export function validateEngineStart(room, body = {}) {
+  const identity = taskLineRefusal(body)
+  if (identity !== undefined) return identity
   const paths = validateEnginePaths(room, body)
   if (paths !== undefined) return paths
   return validatePipelineDefinition(body.pipeline)

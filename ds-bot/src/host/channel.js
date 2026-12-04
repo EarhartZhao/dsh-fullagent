@@ -1,7 +1,7 @@
 // Client channel: the team view the browser renders, and the POST /api/bot endpoints.
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { validateEngineStart } from './engine-host.js'
+import { taskLineInput, validateEngineStart } from './engine-host.js'
 import { PUBLISH_ISSUE } from './issue-report.js'
 import { install as installBtw } from './btw.js'
 import { install as installSide } from './side.js'
@@ -585,14 +585,19 @@ export function install(rt) {
           const roomId = String(body.roomId ?? '')
           const refusal = validateEngineStart(rt.roomOf?.(roomId), body)
           if (refusal !== undefined) return fail(refusal, 'bot/refused')
+          // The main agent names the line it builds; both fields are optional and only
+          // passed down. Which line may run is the engine's counter, not this check.
+          const identity = taskLineInput(body)
           try {
             const engine = rt.openEngine?.(roomId, {
               ...(body.dir === undefined ? {} : { dir: String(body.dir) }),
               ...(body.root === undefined ? {} : { root: String(body.root) }),
               ...(body.toolsDir === undefined ? {} : { toolsDir: String(body.toolsDir) }),
+              ...(identity.line === undefined ? {} : { line: identity.line }),
+              ...(identity.ownerBot === undefined ? {} : { ownerBot: identity.ownerBot }),
             })
             if (engine === undefined) return fail('The engine is not available', 'bot/refused')
-            await engine.start(body.pipeline)
+            await engine.start(body.pipeline, identity)
             await rt.save()
             return ok(view())
           } catch (error) {

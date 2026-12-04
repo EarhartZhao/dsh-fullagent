@@ -1798,17 +1798,22 @@ export function createEngineAdapter({
     return undefined
   }
 
-  async function start(def = pipeline) {
+  // `options.line`/`options.ownerBot` name this run when the caller knows them (the HTTP
+  // entry does); otherwise the adapter's own values apply. A second run started in the
+  // same room therefore carries its own identity instead of the first run's.
+  async function start(def = pipeline, options = {}) {
     const state = journal.state()
     if (state.status === 'running' || state.status === 'paused') return { runId: state.runId, started: false, view: sync() }
     const problem = validatePipelineDefinition(def)
     if (problem !== undefined) throw Object.assign(new Error(problem), { code: 'bot/invalid' })
+    const startLine = typeof options.line === 'string' && options.line !== '' ? options.line : line
+    const startOwner = typeof options.ownerBot === 'string' && options.ownerBot !== '' ? options.ownerBot : ownerBot
     const produced = commit(() => core.start(def, {
       now,
       id: runId,
       policyVersion: def?.policyVersion,
-      ...(line === undefined ? {} : { line }),
-      ...(ownerBot === undefined ? {} : { ownerBot }),
+      ...(startLine === undefined ? {} : { line: startLine }),
+      ...(startOwner === undefined ? {} : { ownerBot: startOwner }),
     }))
     // Starting it is this process driving it. A run whose first nodes are gates dispatches
     // nothing for a while, and the overview must not call it "not driven" meanwhile: that
