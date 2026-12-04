@@ -2190,6 +2190,13 @@ export function createEngineAdapter({
         role: 'task-report',
         taskId: mapping.rtTaskId,
         recordExchange: false,
+        // A peer message is for the turn the target is in: a follow-up waits for its next
+        // turn, and a task seat usually answers and reports in one turn, so the queued
+        // message is dropped when that turn ends (measured on a real run: the inbox was
+        // spliced out with nothing inserted and the message never reached the turn). Steer
+        // cuts into the running turn, which is what "the engine relays it" means. An idle
+        // seat takes the follow-up as its next message.
+        steer: turnInFlight(mapping.sessionId),
         text: `A message from another task of this run (${from}):\n${text}`,
       })
       return true
