@@ -945,7 +945,12 @@ export function createEngineAdapter({
       if (now() - lastEvent < stallTimeoutMs) continue
       const lastFile = Math.max(latestChangeUnder(mapping.workDir), mapping.at ?? 0)
       if (now() - lastFile < stallTimeoutMs) continue
-      candidates.push({ taskId, mapping, idleMs: now() - lastEvent })
+      // A settling background job is a wake source of its own: the host delivers its
+      // output into the seat and that turn ends the task. A job can also never settle
+      // (a server nobody stops), which is the hang this scan exists for — so a live job
+      // only rules out *killing* the seat, not closing the node from the files.
+      const jobs = rt.runningJobs?.(mapping.sessionId) ?? []
+      candidates.push({ taskId, mapping, idleMs: now() - lastEvent, liveJobs: jobs.length })
     }
     // Nothing dispatched is running: no scan to schedule, and no timer that a host
     // without work would otherwise keep re-arming.
@@ -980,7 +985,7 @@ export function createEngineAdapter({
     return progressed
   }
 
-  async function recoverStalled({ taskId, mapping, idleMs }) {
+  async function recoverStalled({ taskId, mapping, idleMs, liveJobs = 0 }) {
     const state = journal.state()
     const task = state.tasks[taskId]
     const node = mapping.nodeId === undefined ? undefined : state.nodes?.[mapping.nodeId]
@@ -998,6 +1003,12 @@ export function createEngineAdapter({
         clearStall(node.id)
         await reportTask(mapping, { summary: `the worker wrote its files but never reported; recovered from the disk after ${minutes} minutes without progress` })
         return true
+      }
+      if (liveJobs > 0) {
+        // The worker may still be producing output, and its job will wake it. Wait for
+        // that instead of rebuilding a seat that is alive.
+        log(`worker ${taskId} has ${liveJobs} background job(s) running; not rebuilding it`)
+        return false
       }
       clearStall(node.id)
       commit(() => [{ kind: EVENT.TASK_LOST, taskId, reason: `stalled: ${reason}`, at: now() }])
@@ -1032,6 +1043,12 @@ export function createEngineAdapter({
       if (error?.code !== undefined && !expected.includes(error.code)) throw error
       failure = error
       log(`stalled node ${node.id} does not pass on the disk: ${error?.code ?? ''} ${error?.message ?? error}`)
+    }
+    if (liveJobs > 0) {
+      // The disk does not pass yet, and the seat is still running a job that can wake it
+      // when it settles. Redispatching now would kill live work; wait for that wake.
+      log(`stalled node ${node.id} keeps waiting: ${liveJobs} background job(s) still running`)
+      return false
     }
     const produced = commit((snapshot) => core.stallRecover(snapshot, {
       nodeId: node.id,
