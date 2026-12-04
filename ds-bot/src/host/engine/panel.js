@@ -280,7 +280,11 @@ export function runsPanel(runs = []) {
     const status = row.status === 'running' && row.driven === false
       ? `${RUN_STATUS_TEXT.running}（本进程未驱动）`
       : (RUN_STATUS_TEXT[row.status] ?? row.status)
-    return `${label}：${status}${row.line === '' ? '' : ` · ${row.line}`}`
+    // A question the run's own line does not already show. The panel only counts the
+    // questions on nodes still in play, so a budget question on a node that already
+    // passed is invisible there and must still be visible here — once, not twice.
+    const waiting = row.open > 0 && !/等你处理/.test(row.line) ? ` · 待答复 ${row.open}` : ''
+    return `${label}：${status}${row.line === '' ? '' : ` · ${row.line}`}${waiting}`
   })
   if (folded > 0) lines.push(`另有 ${folded} 个已结束或未驱动的 run`)
   const text = lines.join('\n')
