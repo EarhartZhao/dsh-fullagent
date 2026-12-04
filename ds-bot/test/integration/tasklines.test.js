@@ -210,7 +210,7 @@ const gateDef = () => pipeline([
 
 // 模拟宿主重启：旧 adapter 全部消失，内存计数清零，run 只剩盘上的 journal。
 function restart(host, options = {}) {
-  for (const adapter of [...host.rt.engines.values()]) adapter.dispose()
+  for (const adapter of host.rt.engines.values()) adapter.dispose()
   host.rt.engines.clear()
   delete host.rt.engineGate
   installEngineHost(host.rt, { globalRunning: 20, maxLines: 3, ...options })
