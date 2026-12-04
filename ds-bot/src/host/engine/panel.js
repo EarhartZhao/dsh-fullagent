@@ -168,11 +168,18 @@ export function panel(state = {}, { now, stalled } = {}) {
   const quota = countOf('quota')
   const running = ended ? 0 : Number(state.quota?.running ?? 0)
   const budget = budgetRatioOf(state)
+  // Sub-agents waiting for a host seat are not nodes: their task sits in the journal as
+  // queued while the node it belongs to keeps running. Counting them here keeps the node
+  // out of the quota group (it is not blocked) without hiding the wait.
+  const workers = ended
+    ? 0
+    : Object.values(state.tasks ?? {}).filter(task => (task.parentTaskId ?? null) !== null && task.blockedReason === 'quota').length
 
   const parts = []
   if (human > 0) parts.push(`等你处理 ${human}`)
   if (blocked > 0) parts.push(`卡住 ${blocked}`)
   if (quota > 0) parts.push(`配额排队 ${quota}`)
+  if (workers > 0) parts.push(`子agent排队 ${workers}`)
   if (running > 0) parts.push(`在跑 ${running}`)
   if (budget !== null) parts.push(`预算 ${Math.round(budget * 100)}%`)
   const line = parts.length === 0 ? '没有进行中的节点' : parts.join(' · ')
@@ -194,7 +201,7 @@ export function panel(state = {}, { now, stalled } = {}) {
     : items.some(item => YELLOW_REASONS.has(item.reason)) ? 'yellow' : 'gray'
 
   return {
-    head: { human, blocked, quota, running, budget },
+    head: { human, blocked, quota, running, budget, workers },
     line,
     tone,
     groups,
@@ -260,6 +267,8 @@ export function runsPanel(runs = []) {
         open: Number.isFinite(entry.open) ? entry.open : (head.human ?? 0),
         driven: entry.driven === true,
         budget: typeof head.budget === 'number' ? head.budget : null,
+        // Sub-agents of this run waiting for a host seat. Copied like every other count.
+        workers: Number.isFinite(head.workers) ? head.workers : 0,
         // Two names, one meaning each: `taskLine` is the task line id (P1: one run = one
         // line) and is null when the caller has no host to tell it; `panelLine` is that
         // run's panel sentence, which the text below reads. A single field for both made
@@ -312,6 +321,7 @@ export function runsPanel(runs = []) {
   if (totalOf('blocked') > 0) parts.push(`卡住 ${totalOf('blocked')}`)
   const queuedCount = rows.filter(row => row.queued).length
   if (queuedCount > 0) parts.push(`任务线排队 ${queuedCount}`)
+  if (totalOf('workers') > 0) parts.push(`子agent排队 ${totalOf('workers')}`)
   if (totalOf('running') > 0) parts.push(`在跑 ${totalOf('running')}`)
   if (budgets.length > 0) parts.push(`预算 ${Math.round(Math.max(...budgets) * 100)}%`)
   return { empty: false, headline: parts.join(' · '), rows, text }

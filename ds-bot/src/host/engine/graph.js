@@ -7,7 +7,12 @@ export const KINDS = Object.freeze(['work', 'review', 'gate'])
 // The three permission presets DSH offers. Engine tasks default to workspace-write;
 // a node may ask for another, and asking for a wider one is logged by the adapter.
 export const SANDBOX_MODES = Object.freeze(['read-only', 'workspace-write', 'danger-full-access'])
-export const DEFAULT_QUOTA = Object.freeze({ tasksPerAgent: 20, workersPerTask: 4, depth: 3, globalRunning: 8 })
+// P2: a node seat is depth 1, the sub-agent a role builds from it is depth 2, and a
+// sub-agent builds nothing below itself — that is the default shape. A definition that
+// says `depth: 3` explicitly still gets three levels: `parse()` bakes this default into
+// the frozen definition, so every existing run already carries its own number and no run
+// is made illegal by changing the default here.
+export const DEFAULT_QUOTA = Object.freeze({ tasksPerAgent: 20, workersPerTask: 4, depth: 2, globalRunning: 8 })
 export const TASKS_MAX = 200
 export const DEFAULT_FORBIDDEN = 'no-upstream-mutation'
 

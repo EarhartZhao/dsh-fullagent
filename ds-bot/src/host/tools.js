@@ -1452,7 +1452,13 @@ export function install(rt) {
     const engineTask = rt.pipelineTaskOf?.(exec.agent?.id)
     if (exec.name === 'worker_spawn' || exec.name === 'worker_list') {
       if (engineTask === undefined) return 'worker_spawn and worker_list only work inside a task the engine started.'
-      if (engineTask.mode !== 'manager') return 'Only the manager task of a node can use worker_spawn and worker_list.'
+      // A dispatch always carries `canSpawn` (work node and not yet at the depth limit).
+      // A mapping built by an older host has no such field; for it the old rule stands,
+      // so the guard never becomes a door that opens by accident.
+      const canSpawn = typeof engineTask.canSpawn === 'boolean' ? engineTask.canSpawn : engineTask.mode === 'manager'
+      if (!canSpawn) {
+        return 'Only a work node can spawn workers; a review or a gate has no subordinates, and a task at the depth limit cannot go deeper.'
+      }
     }
     if (exec.name === 'peer_send' && engineTask === undefined) {
       return 'peer_send only works inside a task the engine started: tasks of a run talk to each other through the engine.'

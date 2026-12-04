@@ -479,6 +479,11 @@ export function createEngineAdapter({
         nodeId: task.nodeId,
         status: task.status,
         generation: task.generation,
+        // A worker can wait for a host seat while its node keeps running; this is where
+        // that wait is visible without pretending the node is blocked.
+        blockedReason: task.blockedReason ?? null,
+        depth: task.depth ?? 1,
+        parentTaskId: task.parentTaskId ?? null,
         rtTaskId: dispatched.get(task.id)?.rtTaskId ?? null,
       })),
     }
@@ -600,6 +605,14 @@ export function createEngineAdapter({
     }
   }
 
+  // Who may split: every work node's task, up to the run's depth budget. A review or a
+  // gate never has subordinates, and a task already at the limit would be refused anyway.
+  function canSpawnOf(node, effect) {
+    if (node?.kind !== 'work') return false
+    const limit = journal.state()?.pipeline?.quota?.depth ?? 2
+    return (effect.depth ?? 1) < limit
+  }
+
   async function dispatchTask(effect) {
     const state = journal.state()
     const node = nodeOf(effect.node)
@@ -612,6 +625,39 @@ export function createEngineAdapter({
       // refusing to invent a task keeps the node visibly active instead of failed.
       log(`no task dispatcher for ${effect.taskId}; node ${effect.node} stays active`)
       return undefined
+    }
+    // A worker is an agent session of its own, so it takes a host seat before that session
+    // exists — the same counter the node seats use, keyed by the worker task id (the parent
+    // id already carries the node, so this is (run, node, worker)). A refusal creates no
+    // session: the task stays in the journal as `queued` with `blockedReason: 'quota'`, the
+    // wait is written once, and the pump asks again when a seat comes free. Queuing it in
+    // the journal rather than in this process's memory is what keeps a restart from losing
+    // the request, and it is how a node waits too.
+    if (worker) {
+      const gate = rt?.engineGate
+      if (gate !== undefined && typeof gate.acquire === 'function') {
+        const since = Number.isFinite(taskRecord?.startedAt) ? taskRecord.startedAt : now()
+        const verdict = gate.acquire(gateKey(), effect.taskId, since)
+        if (verdict.ok === false) {
+          if (taskRecord?.blockedReason !== 'quota') {
+            commit((snapshot) => core.gateBlocked(snapshot, {
+              nodeId: effect.node,
+              taskId: effect.taskId,
+              reason: 'host-limit',
+              running: verdict.running,
+              limit: verdict.limit,
+              at: now(),
+            }))
+            log(`task ${effect.taskId} waits for a host seat (${verdict.running}/${verdict.limit})`)
+            sync()
+          }
+          return undefined
+        }
+        if (taskRecord?.blockedReason === 'quota') {
+          // Its wait is over; clearing the mark keeps a running worker out of the queue.
+          commit(() => [{ kind: EVENT.QUOTA_RELEASED, nodeId: effect.node, taskId: effect.taskId, at: now() }])
+        }
+      }
     }
     // The pipeline names a role (产品/前端/…); findBot resolves an id or a name, the way
     // every other host lookup does. botOf alone would refuse the role name.
@@ -688,6 +734,8 @@ export function createEngineAdapter({
       parentTaskId: worker ? effect.parentTaskId : null,
       depth: effect.depth ?? 1,
       mode: effect.mode ?? 'worker',
+      nodeKind: node.kind,
+      canSpawn: canSpawnOf(node, effect),
       at: now(),
       // The stall scan measures silence from here; a real event moves it forward.
       lastEventAt: now(),
@@ -695,9 +743,10 @@ export function createEngineAdapter({
     dispatching.delete(effect.taskId)
     active = true
     saveMap()
-    // Only a manager can spawn workers, so only a manager session gets those tools: a
-    // worker seeing worker_spawn would be an invitation the core would refuse anyway.
-    if ((effect.mode ?? node.mode) === 'manager') {
+    // A work node's task may split; a review or a gate may not, and a task already at the
+    // depth limit would only be refused. Those sessions get no worker tools at all, so a
+    // model is never shown a door that is bolted shut.
+    if (canSpawnOf(node, effect)) {
       try {
         await rt?.attachWorkerTools?.(started?.sessionId ?? sessionId)
       } catch (error) {
@@ -828,6 +877,41 @@ export function createEngineAdapter({
     saveRetries()
     pump.arm(now() + delay)
     log(`dispatch of ${effect.taskId} failed (attempt ${count}/${DISPATCH_BACKOFF_MS.length}); retry in ${Math.round(delay / 1000)}s: ${error?.message ?? error}`)
+  }
+
+  // A worker whose seat was not free is already in the journal as `queued`; this scan
+  // dispatches it as soon as the shared gate admits it. The gate serves the earliest ask
+  // across nodes and workers, so it is not "workers first" or "nodes first".
+  async function dispatchQueuedWorkers() {
+    const gate = rt?.engineGate
+    if (gate === undefined || typeof gate.acquire !== 'function') return false
+    const state = journal.state()
+    if (state.status !== 'running') return false
+    let progressed = false
+    for (const task of Object.values(state.tasks ?? {})) {
+      if (task.parentTaskId === null || task.parentTaskId === undefined) continue
+      if (task.status !== 'queued') continue
+      // Already dispatched (or rebuilt through its own path): never start a second session.
+      if (dispatched.has(task.id)) continue
+      const node = state.nodes[task.nodeId]
+      if (node === undefined || node.status !== 'active') continue
+      const effect = {
+        taskId: task.id,
+        node: task.nodeId,
+        agentId: task.owner,
+        mode: task.mode ?? 'worker',
+        parentTaskId: task.parentTaskId,
+        depth: task.depth ?? 2,
+      }
+      try {
+        const started = await dispatchTask(effect)
+        if (started !== undefined) progressed = true
+      } catch (error) {
+        log(`dispatch of queued worker ${task.id} failed: ${error?.message ?? error}`)
+        await scheduleRetry(effect, error)
+      }
+    }
+    return progressed
   }
 
   async function retryDue() {
@@ -1100,7 +1184,11 @@ export function createEngineAdapter({
       }
     }
     for (const effect of fx.openGate) await openGate(effect)
-    for (const effect of fx.enqueue) log(`node ${effect.nodeId} waits for quota (${effect.reason})`)
+    for (const effect of fx.enqueue) {
+      log(effect.taskId === null || effect.taskId === undefined
+        ? `node ${effect.nodeId} waits for quota (${effect.reason})`
+        : `task ${effect.taskId} of node ${effect.nodeId} waits for quota (${effect.reason})`)
+    }
     for (const effect of fx.redeliver) {
       for (const message of effect.messages ?? []) log(`task ${effect.taskId} still needs "${message.text}" after rebuild`)
     }
@@ -1215,6 +1303,33 @@ export function createEngineAdapter({
       }
       if (!held && !queued && node.status === 'active' && wanted) {
         gate.adopt?.(runId, node.id)
+        changed = true
+      }
+    }
+    // Workers hold seats in the same counter. Journal state, not bookkeeping, decides:
+    // a worker that reported, was lost, or whose node went away gives its seat back; one
+    // that was already dispatched when this process took the run over takes its seat back.
+    for (const task of Object.values(state.tasks ?? {})) {
+      if (task.parentTaskId === null || task.parentTaskId === undefined) continue
+      const held = gate.holds?.(runId, task.id) === true
+      const waiting = gate.queued?.(runId, task.id) === true
+      // A worker whose node is no longer active cannot run either: a stale node keeps no
+      // seat, or its worker would hold one for ever.
+      const node = state.nodes?.[task.nodeId]
+      const wanted = (task.status === 'queued' || task.status === 'working') && node?.status === 'active'
+      if (held && !wanted) {
+        gate.release(runId, task.id)
+        commit(() => [{ kind: EVENT.QUOTA_RELEASED, nodeId: task.nodeId, taskId: task.id, at: now() }])
+        changed = true
+        continue
+      }
+      if (waiting && !wanted) {
+        gate.forget?.(runId, task.id)
+        changed = true
+        continue
+      }
+      if (!held && !waiting && wanted && dispatched.has(task.id)) {
+        gate.adopt?.(runId, task.id)
         changed = true
       }
     }
@@ -1439,6 +1554,10 @@ export function createEngineAdapter({
     // host's three lines for ever, and every new line would queue behind it. It asks again
     // the moment a signature gives it work, and `since` is still its start, so it keeps its
     // place in the queue.
+    // Workers waiting for a seat are asked for again before new nodes take one: the gate
+    // decides whose turn it is, and a worker that already queued must not be overtaken by
+    // a node that asks later.
+    if (await dispatchQueuedWorkers()) progress = true
     if (!lineHeld(state)) {
       if (releaseLineSlot()) progress = true
     } else {
@@ -2397,6 +2516,11 @@ export function createEngineAdapter({
       // a pump alone would only look at state and never see the new event's effect.
       await runEffects(produced)
       await pump.pump()
+      // The task exists in the journal either way; whether a session exists yet is the
+      // host's answer, and the caller is told which one it got.
+      if (!dispatched.has(produced.taskId)) {
+        return { ok: false, queued: true, reason: 'host-limit', taskId: produced.taskId, depth: produced.depth }
+      }
       return { ok: true, taskId: produced.taskId, depth: produced.depth }
     } catch (error) {
       if (error?.code === 'WorkerLimitExceeded' || error?.code === 'DepthExceeded' || error?.code === 'IllegalTransition') {

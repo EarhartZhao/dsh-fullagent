@@ -409,17 +409,34 @@ export function apply(state, entry) {
       break
     }
     case EVENT.QUOTA_BLOCKED: {
-      const node = state.nodes[entry.nodeId]
-      if (node !== undefined) {
-        node.blockedReason = 'quota'
-        if (at !== undefined) node.blockedAt = at
+      // A node waiting for a seat and a worker waiting for one are different facts. The
+      // node's task keeps running while its worker queues, so marking the node here would
+      // draw a running node as blocked; the wait belongs to the task.
+      const task = entry.taskId === undefined || entry.taskId === null ? undefined : state.tasks?.[entry.taskId]
+      if (task !== undefined) {
+        task.blockedReason = 'quota'
+        if (at !== undefined) task.blockedAt = at
+      } else {
+        const node = state.nodes[entry.nodeId]
+        if (node !== undefined) {
+          node.blockedReason = 'quota'
+          if (at !== undefined) node.blockedAt = at
+        }
       }
-      state.quota.lastBlocked = { nodeId: entry.nodeId, reason: entry.reason, at }
+      state.quota.lastBlocked = { nodeId: entry.nodeId, taskId: entry.taskId ?? null, reason: entry.reason, at }
       break
     }
-    case EVENT.QUOTA_RELEASED:
-      state.quota.lastReleased = { nodeId: entry.nodeId ?? null, at }
+    case EVENT.QUOTA_RELEASED: {
+      // A task's wait ends when it gets a seat (or when its seat goes back): the mark has
+      // to go with it, or the panel would keep saying a running worker is queued.
+      const task = entry.taskId === undefined || entry.taskId === null ? undefined : state.tasks?.[entry.taskId]
+      if (task !== undefined && task.blockedReason === 'quota') {
+        task.blockedReason = null
+        delete task.blockedAt
+      }
+      state.quota.lastReleased = { nodeId: entry.nodeId ?? null, taskId: entry.taskId ?? null, at }
       break
+    }
     case EVENT.ATTENTION_RAISED: {
       const id = entry.attentionId ?? `${entry.taskId}:${state.seq}`
       state.attention[id] = {
@@ -599,9 +616,18 @@ export function gateBlocked(state, input = {}) {
   const node = state.nodes[nodeId]
   if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
   const reason = String(input.reason ?? 'host-limit')
-  if (node.blockedReason === 'quota') return result([], { accepted: false, blocked: true, reason })
+  // A worker waits too, but through its task id: the node keeps running and must not
+  // appear in the quota group, and one wait writes one event.
+  const taskId = input.taskId === undefined || input.taskId === null ? undefined : String(input.taskId)
+  if (taskId === undefined) {
+    if (node.blockedReason === 'quota') return result([], { accepted: false, blocked: true, reason })
+  } else if (state.tasks?.[taskId]?.blockedReason === 'quota') {
+    return result([], { accepted: false, blocked: true, reason })
+  }
   return result([nextEvent(state)(EVENT.QUOTA_BLOCKED, {
-    nodeId, reason, running: input.running ?? null, limit: input.limit ?? null, at: now(input),
+    nodeId,
+    ...(taskId === undefined ? {} : { taskId }),
+    reason, running: input.running ?? null, limit: input.limit ?? null, at: now(input),
   })], { accepted: false, blocked: true, reason })
 }
 
@@ -808,14 +834,19 @@ export function rework(state, input = {}) {
   return result(tagEvents(events, input.id), { accepted: true, nodeId, taskId, attempt, staleCount: staleIds.size })
 }
 
-// A manager task asks the engine for a worker. The engine owns the id and the quota;
-// the event is the only place the parent link lives, so replay rebuilds the same tree.
+// A task asks the engine for a worker. The engine owns the id and the quota; the event
+// is the only place the parent link lives, so replay rebuilds the same tree.
+//
+// Who may split is decided by the node, not by `mode`: a role agent builds its own
+// sub-agents, so every work node's task can, while a review or a gate must not have
+// subordinates at all. `mode: manager` only changes the brief a task gets.
 export function spawnWorker(state, input = {}) {
   const parentTaskId = String(input.taskId ?? input.parentTaskId ?? '')
   const parent = state.tasks[parentTaskId]
   if (parent === undefined) fail('IllegalTransition', `Unknown task "${parentTaskId}".`, { taskId: parentTaskId })
-  if (parent.mode !== 'manager') {
-    fail('IllegalTransition', `Task "${parentTaskId}" is not a manager; only a manager task can spawn workers.`, { taskId: parentTaskId, mode: parent.mode ?? null })
+  const parentNode = parent.nodeId === undefined ? undefined : state.nodes?.[parent.nodeId]
+  if (parentNode?.kind !== 'work') {
+    fail('IllegalTransition', `Task "${parentTaskId}" belongs to a ${parentNode?.kind ?? 'unknown'} node; only a work node can spawn workers.`, { taskId: parentTaskId, nodeId: parent.nodeId ?? null, kind: parentNode?.kind ?? null })
   }
   const quota = quotaOf(state)
   const depth = (parent.depth ?? 1) + 1
@@ -1230,7 +1261,7 @@ export function effects(events = []) {
         out.openGate.push({ gateId: entry.gateId, ask: entry.ask ?? [], binds: entry.binds ?? [], ifRejected: entry.ifRejected ?? [] })
         break
       case EVENT.QUOTA_BLOCKED:
-        out.enqueue.push({ nodeId: entry.nodeId, reason: entry.reason })
+        out.enqueue.push({ nodeId: entry.nodeId, taskId: entry.taskId ?? null, reason: entry.reason })
         break
       case EVENT.TASK_REBUILT:
         out.redeliver.push({ taskId: entry.taskId, messages: entry.messages ?? [] })

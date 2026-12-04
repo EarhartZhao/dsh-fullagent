@@ -36,7 +36,7 @@ export function quotaOf(state) {
   return {
     tasksPerAgent: quota.tasksPerAgent ?? 20,
     workersPerTask: quota.workersPerTask ?? 4,
-    depth: quota.depth ?? 3,
+    depth: quota.depth ?? 2,
     globalRunning: quota.globalRunning ?? 8,
   }
 }
