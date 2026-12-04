@@ -178,11 +178,20 @@ depth 3: N = R × (1 + T + T·W)
 
 ### 4.6 token 预算与熔断（M4）
 
-- **数据源**：DSH 的 `sessionProjections.tokenUsage`，按 task 的 session 取——**只信宿主，不信 agent 自述**。取不到就跳过，**不编数字**。
+- **数据源**：宿主 `session/event` 事件流里 `assistant/message` / `assistant/attempt` 的 `data.usage`，按**与 `dsh-token-meter` 同一口径**折叠——槽位 = `turn+step`，同槽重复样本**替换不累加**，`llm/retry-started` 清掉该槽；只累加本 run 各席位的会话。**只信宿主，不信 agent 自述**；没有样本的席位算未知，不设 `state.budget`、面板不出预算段，**不编数字**。
+- **为什么不用 `sessionProjections`**：`sessionProjections.snapshot()` 与 `tokenMeter.measure()` 对一个引擎任务会话只看到建会话前缀（实测 `seq=8`），读到 0；而这条事件流在 `turn/end` **之前**就能收到带 `usage` 的样本（实测 `seq=19/27/35`，`turn/end` 在 `seq=38`）。
 - **limit**：pipeline 的 `budget.tokens`；没配就不限。
 - **80%**：发一条非阻塞汇报，**只发一次**（按 `used` 单调递增判）。
 - **100%**：`pause(state)` + `attention.raised{reason:'budget', options:['raise the budget','stop the run']}`，由人决定加预算还是停；已暂停后不重复抛。
 - **面板**：`panel.head.budget` 填真实比例；为 `null` 时不显示预算段。
+- **「加预算」的动作语义尚未拍板**（提高多少、是否自动 resume），本文档暂不定义；拍板后再补。
+
+**熔断精度与固有过冲（如实记录）**：
+
+- 按宿主事件流的真实用量累加，熔断**能停调度，不能停已经派发出去的回合**；
+- 因此实际用量可能超过 limit，超出量级是「**每个在跑席位各自再跑完一轮**」，与在跑席位数量相关；
+- 真机实测一例：`limit = 45000`，在 `150034` 时暂停，最终 `343509`（**763%**）——原因是暂停那一刻还有回合在跑、样本陆续到达；
+- 所以 token 预算的定位是**成本熔断阀**，不是**精确配额**；要更紧就把 limit 设在预期花费的下方。
 
 ---
 

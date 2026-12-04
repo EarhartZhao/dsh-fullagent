@@ -64,4 +64,4 @@
 ## 8. 已拍板（2026-12-04）
 
 1. **host 总上限按核数**：`clamp(物理核数, 4, 16)`。本机 8 核（6 性能 + 2 能效）→ **8**，与设计文档的默认值一致；换机器自动跟随。
-2. **token 预算直接做成熔断**：数据源用 DSH 的 `sessionProjections` 的 `tokenUsage`（按 task 的 session 取，可信、不是 agent 自述）；80% 发非阻塞汇报，100% **暂停 run + 抛 attention**，由人决定加预算还是停。
+2. **token 预算直接做成熔断**：数据源用宿主 `session/event` 事件流里 `assistant/message` / `assistant/attempt` 的 `data.usage`，按与 `dsh-token-meter` 同一口径折叠（槽位 `turn+step`、同槽替换不累加、`llm/retry-started` 清槽；只算本 run 各席位），可信、不是 agent 自述；80% 发非阻塞汇报，100% **暂停 run + 抛 attention**，由人决定加预算还是停。注意熔断能停调度、停不了在跑回合，实际用量可能过冲，见 `TECHNICAL-DESIGN` §4.6。
