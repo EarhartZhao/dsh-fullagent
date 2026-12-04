@@ -281,6 +281,10 @@ export function install(rt, options = {}) {
         pipeline: model.pipeline ?? null,
         status: model.status ?? 'created',
         nodes: model.progress?.total ?? null,
+        // The same split the panel already makes: a run this process drives, and the
+        // questions that still wait for a person in any state.
+        driven: model.driven === true,
+        open: Array.isArray(model.attention) ? model.attention.length : 0,
         panel: model.panel,
       })
     }

@@ -224,11 +224,15 @@ function compareRuns(a, b) {
   return a.roomId < b.roomId ? -1 : a.roomId > b.roomId ? 1 : 0
 }
 
-// `runs` is one entry per live run: { roomId, runId, pipeline, status, nodes?, panel }
-// where `panel` is what `panel(state, { now })` returned. `nodes` is the run's node
-// count (the adapter's view has it; `panel()` only counts blocked nodes), so it is
-// taken from the entry and falls back to a panel that carries `progress.total` itself.
+// `runs` is one entry per live run: { roomId, runId, pipeline, status, nodes?, driven?,
+// open?, panel } where `panel` is what `panel(state, { now })` returned, `driven` says
+// this process drives the run, and `open` counts its unanswered questions. `nodes` is the
+// run's node count (the adapter's view has it; `panel()` only counts blocked nodes), so it
+// is taken from the entry and falls back to a panel that carries `progress.total` itself.
 // Every count is copied from that run, never summed across runs.
+//
+// The rows keep every run; the text lists only what needs looking at and folds the rest,
+// so a host that has been used for months still answers in one screen.
 export function runsPanel(runs = []) {
   const rows = (Array.isArray(runs) ? runs : [])
     .filter(entry => entry !== null && typeof entry === 'object' && entry.panel !== undefined && entry.panel !== null)
@@ -248,6 +252,10 @@ export function runsPanel(runs = []) {
         running: head.running ?? 0,
         blocked: head.blocked ?? 0,
         human: head.human ?? 0,
+        // Unanswered questions in any state, and whether this process drives the run.
+        // The rows keep both: the fold below only decides what is drawn.
+        open: Number.isFinite(entry.open) ? entry.open : (head.human ?? 0),
+        driven: entry.driven === true,
         budget: typeof head.budget === 'number' ? head.budget : null,
         line: typeof single.line === 'string' ? single.line : '',
         tone: single.tone ?? 'gray',
@@ -258,16 +266,24 @@ export function runsPanel(runs = []) {
   if (rows.length === 0) {
     return { empty: true, headline: '没有进行中的 run', rows: [], text: '没有进行中的 run' }
   }
-  // One run per line: its own status, then the same single-run summary the room's own
-  // panel shows. The panel already reports an ended run as having nothing running, so
-  // there is one reading of a run's numbers, not two.
-  const text = rows
-    .map((row) => {
-      const label = row.roomId === '' ? (row.runId ?? 'run') : row.roomId
-      const status = RUN_STATUS_TEXT[row.status] ?? row.status
-      return `${label}：${status}${row.line === '' ? '' : ` · ${row.line}`}`
-    })
-    .join('\n')
+  // What a person has to look at now: a run that is running, one with a question still
+  // open in any state, or one with a blocked node. Everything else — finished, failed,
+  // and a run only this host's disk remembers — is one count at the end, so a machine
+  // that has been used for months still answers in one screen. The rows keep every run;
+  // only the text is folded.
+  const listed = rows.filter(row => row.status === 'running' || row.open > 0 || row.blocked > 0)
+  const folded = rows.length - listed.length
+  const lines = listed.map((row) => {
+    const label = row.roomId === '' ? (row.runId ?? 'run') : row.roomId
+    // A run recovered from its journal is not being driven by this process: saying
+    // "进行中" alone would read as if it were working right now.
+    const status = row.status === 'running' && row.driven === false
+      ? `${RUN_STATUS_TEXT.running}（本进程未驱动）`
+      : (RUN_STATUS_TEXT[row.status] ?? row.status)
+    return `${label}：${status}${row.line === '' ? '' : ` · ${row.line}`}`
+  })
+  if (folded > 0) lines.push(`另有 ${folded} 个已结束或未驱动的 run`)
+  const text = lines.join('\n')
   const totalOf = key => rows.reduce((sum, row) => sum + (Number.isFinite(row[key]) ? row[key] : 0), 0)
   const budgets = rows.map(row => row.budget).filter(value => typeof value === 'number')
   const parts = [`${rows.length} 个 run`]

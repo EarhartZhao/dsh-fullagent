@@ -461,6 +461,10 @@ export function createEngineAdapter({
       gates,
       cards: gates,
       attention,
+      // Is anything in this run alive in *this* process? A run recovered from its journal
+      // alone is a room from an earlier life: the host shows it, but nothing here drives
+      // it, and the overview must say so instead of reporting it as running.
+      driven: active,
       panel: panel(state, { now: now(), stalled: stalledNodes }),
       tasks: Object.values(state.tasks).map(task => ({
         taskId: task.id,
