@@ -165,9 +165,13 @@ test('[I-N6] manager 的派单 brief 教它拆 worker，worker 的 brief 保持�
 })
 
 // Attaching the tools to a worker Session is misleading even though core would refuse
-// the request: the tool must simply not be there. A rebuilt worker is still a worker.
-test('[I-N7] worker_spawn 只挂给 manager 会话：worker 与重建出来的 worker 都拿不到', async (t) => {
-  const def = pipeline([manager('S0')])
+// the request: the tool must simply not be there. Whether a depth-2 worker may spawn
+// depends on the pipeline's depth: default 2 means it is the last level, explicit 3 means
+// it is a legal middle layer.
+const depthQuota = depth => ({ quota: { tasksPerAgent: 20, workersPerTask: 4, depth, globalRunning: 20 } })
+
+test('[I-N7] 默认 depth 2：worker 与重建出来的 worker 都拿不到 worker_spawn', async (t) => {
+  const def = pipeline([manager('S0')], depthQuota(2))
   const { host, adapter, parentTaskId } = await start(t, def)
   assert.equal(host.attached.length, 1, 'manager 的派单要挂工具')
   assert.equal(host.attached[0], host.tasks[0].sessionId)
@@ -175,7 +179,13 @@ test('[I-N7] worker_spawn 只挂给 manager 会话：worker 与重建出来的 w
   const spawned = await requestWorker(adapter, parentTaskId, { title: '做接口', brief: '把接口做出来' })
   assert.equal(spawned.ok, true)
   const worker = host.tasks[1]
-  assert.ok(!host.attached.includes(worker.sessionId), 'worker 会话上没有 worker_spawn')
+  assert.ok(!host.attached.includes(worker.sessionId), 'depth-2 的 worker 会话上没有 worker_spawn')
+
+  // 就算绕过挂载直接叫，也必须被深度的判据挡住。
+  const workerTaskId = Object.keys(adapter.journal.state().tasks).find(id => id.includes('#w'))
+  const refused = await adapter.requestWorker(workerTaskId, { title: '再拆', brief: '不该发生' })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'DepthExceeded', '默认深度 2 下再拆就是第 3 层')
 
   await adapter.taskLost(worker.id, 'session lost')
   await adapter.pump()
@@ -183,6 +193,27 @@ test('[I-N7] worker_spawn 只挂给 manager 会话：worker 与重建出来的 w
   assert.match(String(rebuilt.title), /S0#1#w1/, '重建重派的是同一个 taskId')
   assert.ok(!host.attached.includes(rebuilt.sessionId), '重建出来的 worker 仍然拿不到 worker_spawn')
   assert.equal(host.attached.length, 1, '整个过程中只有 manager 那一次挂载')
+  adapter.dispose()
+})
+
+test('[I-N7b] 显式 depth 3：depth-2 的 worker 是合法中间层，拿得到 worker_spawn', async (t) => {
+  const def = pipeline([manager('S0')], depthQuota(3))
+  const { host, adapter, parentTaskId } = await start(t, def)
+  const spawned = await requestWorker(adapter, parentTaskId, { title: '做接口', brief: '把接口做出来' })
+  assert.equal(spawned.ok, true)
+  const worker = host.tasks[1]
+  assert.ok(host.attached.includes(worker.sessionId), '显式 depth 3 下 depth-2 的 worker 能继续拆')
+
+  const workerTaskId = Object.keys(adapter.journal.state().tasks).find(id => id.includes('#w'))
+  const deeper = await adapter.requestWorker(workerTaskId, { title: '再拆一层', brief: '做更细的' })
+  assert.equal(deeper.ok, true, `第 3 层应允许：${JSON.stringify(deeper)}`)
+  assert.equal(deeper.depth, 3)
+
+  const tasks = adapter.journal.state().tasks
+  const deepestId = Object.keys(tasks).find(id => tasks[id].depth === 3)
+  const refused = await adapter.requestWorker(deepestId, { title: '第 4 层', brief: '不该发生' })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'DepthExceeded', '第 4 层必须被拒')
   adapter.dispose()
 })
 
