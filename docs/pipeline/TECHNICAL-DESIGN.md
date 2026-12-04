@@ -440,7 +440,7 @@ nodes:
 |---|---|---|
 | ① | **清单闭合** | checklist 由 pipeline 定义提供（`checklistFrom: pipeline`），agent 逐项给结论；少一项失败，不许出整体性结论 |
 | ② | **证据必填** | `pass` 必须带 `file:line` 或「命令 + exit code」；无证据的 pass 一律判失败 |
-| ③ | **独立性** | reviewer ≠ 被审节点 owner，自审直接拒 |
+| ③ | **独立性** | reviewer ≠ 被审节点 owner；**开了 `review.selfReview` 且 owner 相同时允许自审**（见下「角色自审」） |
 
 **`review.passed` 只表示"清单跑完了"，不表示"没问题"。** 所以 fail 处置写死：
 
@@ -448,6 +448,58 @@ nodes:
 - **连续 2 轮 fail → 升级为 `gate.ask`**，交给人裁
 
 不写这条，两个 agent 会互相踢到天亮。
+
+#### 角色自审（P3）
+
+**定义层**（pipeline 级）：
+
+```yaml
+review:
+  selfReview: false     # 缺省 false；旧定义行为一字不变
+  sampleSize: 3         # 缺省 3；这是下限，不是上限
+```
+
+**什么叫自审**：`pipeline.review.selfReview === true` **且** 评审节点与被评审节点 **owner 相同**。开了开关但换了人 → **不算自审**，不要求抽样、不打自审标记（换人审本来就有对抗性）。
+
+**required 公式（写清算术）**：
+
+```
+required = min(清单条数, max(3, sampleSize, ceil(清单条数 × 20%)))
+```
+
+`min(清单条数, …)` 不能省：清单只有 1–2 条时要求抽 3 条，按 id 去重**根本抽不出来**，会把评审锁死。验算：
+
+| 清单条数 | sampleSize | required |
+|---|---|---|
+| 1 | 3 | 1 |
+| 2 | 3 | 2 |
+| 3 | 3 | 3 |
+| 10 | 1 | 3 |
+| 20 | 3 | 4 |
+| 20 | 6 | 6 |
+
+**`sampled` 形状**：`{ id, artifact, evidence }` 三键齐全；`id` 必须**逐字命中**该评审 checklist 的一条（否则拒绝）；按 id 去重；section 解析**位置无关**——遇到下一个顶级键即停，与 checklist 同一规则。
+
+**拒绝**：`ReviewSampleMissing`，details 分三种：
+
+| 情况 | details |
+|---|---|
+| 条数不够 | `{ required, got, missing }`，`missing` 是**全部没抽到的** checklist id |
+| id 不在清单 | `{ id, allowed }` |
+| 条目缺键或 evidence 不合格 | `{ index, field }` |
+
+失败**不写任何事件**。
+
+**机器校验不放松**：DoD / forbidden / 工件闭合 / hash / checklist 全部照旧；抽样是**额外门槛**，不是替代。
+
+**门禁留痕**：`gate.signed` 带 `selfReview: [{ nodeId, sampled }]`；**未签字的卡片上就有**（人签字那一刻要能看出这是自审）；`view().gates[].decision.selfReview` 同名。**事件 kind 集合不变。**
+
+**recheck 兼容**：`ReviewSampleMissing` 进 recheck / harvest 的 expected 表——是**结构化拒绝**而不是抛异常，人补抽样后 recheck 即可，不必 rework 整条链。
+
+**两条设计约束（实现修过的真缺口，不是流水账）**：
+
+- `state.nodes` 的快照**必须携带 `reviewOf`**（此前只在冻结定义里有），否则自审判据永远判不出来；
+- 评审 YAML 的 section 解析**必须位置无关**（遇下一个顶级键即停），否则模型在 `sampled` 后面多写一个 `findings:` 段就把解析带偏。
 
 ### 7.5 可流转集合
 
@@ -476,7 +528,7 @@ Task Agent 从中选一个并给理由，引擎校验后落盘。跳步、越级
 
 1. gate 变 open（needs 全过）
 2. Gate Service 对 `binds` 每个文件算 sha256
-3. 人签：`{by, at, note, bound:[{path, sha256}]}`
+3. 人签：`{by, at, note, bound:[{path, sha256}]}`；本次签字涉及的评审里有自审时，附 `selfReview: [{nodeId, sampled}]`（§7.4）
 4. 之后再进此 gate 或过门时重算；**hash 不一致 → gate 回 open，下游 stale**
 5. **被 stale 波及的下游 gate 不算「待签」。** 只有**签名失效**（hash 变）或**被撤销**（§8.7）的门禁自己回 `open`、可重签；作为下游被波及的 gate 一律回 `closed` 并清 `openedAt`——它等的是上游，不是人。否则撤销 G1 之后 G2 也会被算成"等你签"，面板显示「等你处理 2」（M2 真机抓到）。
 
