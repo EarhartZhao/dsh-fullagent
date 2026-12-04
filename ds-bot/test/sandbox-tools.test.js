@@ -254,3 +254,21 @@ test('M4: peer_send 只在引擎任务会话可见，Bot 自己的会话拿不�
   const refusal = guard('peer_send', 'dm-a')
   assert.ok(typeof refusal === 'string' && refusal.trim() !== '', 'Bot 自己的会话必须被拒，并给原因')
 })
+
+// M4：宿主级总览是主 Bot 的只读窗口。工具要真的注册上（这就是上一轮缺的调用方），
+// 主 Bot 自己的会话放行，引擎任务会话里没有「宿主」可看，一律拒。
+test('M4: engine_overview 已注册，主 Bot 会话可用，引擎任务会话被拒', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  asEngineTask(env.rt, {
+    'task-mgr': { engineTaskId: 'S0#1', nodeId: 'S0', mode: 'manager', roomId: 'r1' },
+  })
+  const tool = env.rt.teamTools.find(def => def.name === 'engine_overview')
+  assert.ok(tool !== undefined, 'engine_overview 必须注册成团队工具')
+  assert.deepEqual(tool.parameters.properties, {}, '无参数')
+
+  const guard = guardOf(env.ctx)
+  assert.equal(guard('engine_overview', 'dm-a'), undefined, '主 Bot 自己的会话可以看总览')
+  const refusal = guard('engine_overview', 'task-mgr')
+  assert.ok(typeof refusal === 'string' && refusal.trim() !== '', '引擎任务会话里必须被拒')
+})
