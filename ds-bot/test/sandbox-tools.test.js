@@ -240,3 +240,17 @@ test('M3b: Bot 自己的会话不受引擎任务白名单影响', async (t) => {
   // 不在引擎里的会话也不能拿到 worker 工具。
   assert.ok((guard('worker_spawn', 'dm-a') ?? '') !== '', 'worker_spawn 只属于引擎任务')
 })
+
+// M4：横向对话只能经引擎中转，所以 peer_send 和 worker_spawn 一样，只属于引擎任务会话。
+test('M4: peer_send 只在引擎任务会话可见，Bot 自己的会话拿不到', async (t) => {
+  const env = await startEnv()
+  t.after(env.stop)
+  asEngineTask(env.rt, {
+    'task-mgr': { engineTaskId: 'S0#1', nodeId: 'S0', mode: 'manager', roomId: 'r1' },
+  })
+  const guard = guardOf(env.ctx)
+
+  assert.equal(guard('peer_send', 'task-mgr'), undefined, '引擎任务会话要能发横向消息')
+  const refusal = guard('peer_send', 'dm-a')
+  assert.ok(typeof refusal === 'string' && refusal.trim() !== '', 'Bot 自己的会话必须被拒，并给原因')
+})
