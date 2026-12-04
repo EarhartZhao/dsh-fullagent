@@ -268,8 +268,10 @@ export function createEngineAdapter({
   } catch {
     // no map yet, or a torn file: dispatch writes the file again on the next task
   }
-  // The sessions the budget meter sums. Seeded from the restored map so a run recovered
-  // in this process still sees the usage its seats already spent.
+  // The sessions the budget meter sums: every seat this adapter dispatched, kept across
+  // continuations so a run that replaced a seat still counts what the old one spent. A run
+  // rebuilt in a fresh process starts its meter at zero: the stream it folds is only what
+  // this process sees (see the budget section below).
   const budgetSeats = new Set(
     [...dispatched.values()].map(mapping => mapping?.sessionId).filter(id => typeof id === 'string' && id !== ''),
   )
@@ -1166,56 +1168,112 @@ export function createEngineAdapter({
   }
 
   // ---- token budget (M4) --------------------------------------------------------
-  // The host's per-session projection is the only trusted source: an agent's own claim
-  // is never used. The figure is a meter read from the sessions, not a run fact, so it
+  // The meter reads the host's own session event stream. Every settled attempt appends an
+  // `assistant/message` (or `assistant/attempt`) whose `data.usage` is the provider's
+  // sample, and that stream is what the `tokenUsage` projection folds; an agent's own
+  // claim is never used. Reading the stream instead of the projection is what keeps the
+  // figure live: a projection only ever sees one part of a task session (measured on a
+  // real run, the live Session had 8 events while the same session's durable log had 39,
+  // usage included). The figure is a meter read from the sessions, not a run fact, so it
   // lives on the live state object and starts over when the run is rebuilt.
   const BUDGET_WARN_RATIO = 0.8
-  // Last reading per session, so a pass only asks the host again about sessions that can
-  // still be spending. A finished seat keeps its last figure instead of being re-read on
-  // every pass for ever.
-  const budgetReadings = new Map()
+  // sessionId -> { slots, totals }. The fold is `dsh-token-meter`'s own rule
+  // (dsh-token-meter/lib/index.js:408-425): one sample slot is one turn+step, so a second
+  // sample for the same slot replaces the first instead of adding to it, and an
+  // `llm/retry-started` clears the slot it restarts.
+  const budgetUsage = new Map()
+  // A row exists for every session the host reports in, not only for the seats known at
+  // dispatch time: a task can settle its first sample before the dispatcher has returned
+  // its session id. Only the seats of this run are summed, and the map is bounded like
+  // any other per-host cache.
+  const BUDGET_MAX_SESSIONS = 128
   let budgetWarned = false
   let budgetStopped = false
 
-  // A reading may be a plain number or any of the names a projection uses. An explicit
-  // total wins; the four DSH components are summed only when no total is given, so a
-  // value is never counted twice.
-  function tokensOf(usage) {
-    if (typeof usage === 'number') return Number.isFinite(usage) ? usage : undefined
-    if (usage === null || typeof usage !== 'object') return undefined
-    for (const key of ['totalTokens', 'total', 'used']) {
-      if (Number.isFinite(usage[key])) return usage[key]
-    }
-    const parts = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
-    if (parts.some(key => Number.isFinite(usage[key]))) {
-      return parts.reduce((sum, key) => sum + (Number.isFinite(usage[key]) ? usage[key] : 0), 0)
-    }
-    if (Number.isFinite(usage.input) || Number.isFinite(usage.output)) {
-      return (Number.isFinite(usage.input) ? usage.input : 0) + (Number.isFinite(usage.output) ? usage.output : 0)
+  const zeroBuckets = () => ({ uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 })
+  const bucketsEqual = (left, right) => left.uncachedInputTokens === right.uncachedInputTokens
+    && left.outputTokens === right.outputTokens
+    && left.cacheReadTokens === right.cacheReadTokens
+    && left.cacheWriteTokens === right.cacheWriteTokens
+  const totalOf = buckets => buckets.uncachedInputTokens + buckets.outputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens
+  const shiftBuckets = (totals, buckets, sign) => ({
+    uncachedInputTokens: totals.uncachedInputTokens + sign * buckets.uncachedInputTokens,
+    outputTokens: totals.outputTokens + sign * buckets.outputTokens,
+    cacheReadTokens: totals.cacheReadTokens + sign * buckets.cacheReadTokens,
+    cacheWriteTokens: totals.cacheWriteTokens + sign * buckets.cacheWriteTokens,
+  })
+  // The slot a sample belongs to. Turn and step are provider numbers, so the same key in
+  // two sessions means nothing: rows are per session.
+  const slotOf = event => `${String(event?.data?.turn)}:${String(event?.data?.step)}`
+
+  // A settled attempt's provider usage: `assistant/message` carries it in `data.usage`;
+  // an `assistant/attempt` may only carry it inside its stream.
+  function usageSampleOf(event) {
+    if (event === null || typeof event !== 'object') return undefined
+    if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return undefined
+    if (event.data?.usage !== undefined) return event.data.usage
+    const stream = event.data?.stream
+    if (Array.isArray(stream)) {
+      for (let index = stream.length - 1; index >= 0; index -= 1) {
+        if (stream[index]?.type === 'usage' && stream[index]?.usage !== undefined) return stream[index].usage
+      }
     }
     return undefined
   }
 
-  async function tokenUsageOf(sessionId) {
-    if (typeof sessionId !== 'string' || sessionId === '') return undefined
-    const projections = rt?.ctx?.get?.('sessionProjections')
-    if (projections === undefined || typeof projections.snapshot !== 'function') return undefined
-    let agent
-    try {
-      const maybe = typeof rt?.resolveAgent === 'function' ? rt.resolveAgent(sessionId) : undefined
-      agent = maybe?.then === undefined ? maybe : await maybe
-    } catch {
-      return undefined
+  // One host event folded into its session's meter. Synchronous on purpose: it runs on the
+  // host's append path, so it must not read files or wait for anything.
+  function recordUsage(sessionId, event) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const type = event?.type
+    if (type !== 'assistant/message' && type !== 'assistant/attempt' && type !== 'llm/retry-started') return
+    const slot = slotOf(event)
+    // Only a row that already has a sample can be cleared: an event with nothing to fold
+    // leaves the session's meter unknown rather than creating a zero for it.
+    const known = budgetUsage.get(sessionId)
+    if (type === 'llm/retry-started') {
+      const previous = known?.slots.get(slot)
+      if (previous === undefined) return
+      known.slots.delete(slot)
+      known.totals = shiftBuckets(known.totals, previous, -1)
+      return
     }
-    const session = agent?.session ?? agent
-    if (session === undefined || session === null) return undefined
-    try {
-      const snap = projections.snapshot(session, ['tokenUsage'])
-      const values = snap?.values ?? snap ?? {}
-      return tokensOf(values.tokenUsage)
-    } catch {
-      return undefined
+    const sample = usageSampleOf(event)
+    if (sample === undefined) return
+    let entry = known
+    if (entry === undefined) {
+      entry = { slots: new Map(), totals: zeroBuckets() }
+      budgetUsage.set(sessionId, entry)
+      if (budgetUsage.size > BUDGET_MAX_SESSIONS) {
+        // Drop the oldest row that is not a seat of this run: a seat's row is the run's own
+        // figure, an unrelated session's row only waits for its dispatch to be mapped.
+        for (const key of budgetUsage.keys()) {
+          if (key !== sessionId && !budgetSeats.has(key)) {
+            budgetUsage.delete(key)
+            break
+          }
+        }
+      }
     }
+    const buckets = {
+      uncachedInputTokens: Number.isFinite(sample.inputTokens) ? sample.inputTokens : 0,
+      outputTokens: Number.isFinite(sample.outputTokens) ? sample.outputTokens : 0,
+      cacheReadTokens: Number.isFinite(sample.cacheReadTokens) ? sample.cacheReadTokens : 0,
+      cacheWriteTokens: Number.isFinite(sample.cacheWriteTokens) ? sample.cacheWriteTokens : 0,
+    }
+    const previous = entry.slots.get(slot)
+    // The same sample twice (a replay, or a projection re-read) must not double the figure.
+    if (previous !== undefined && bucketsEqual(previous, buckets)) return
+    if (previous !== undefined) entry.totals = shiftBuckets(entry.totals, previous, -1)
+    entry.slots.set(slot, buckets)
+    entry.totals = shiftBuckets(entry.totals, buckets, 1)
+  }
+
+  // What this session has spent, or undefined when the host has not reported a single
+  // sample for it: an unreadable meter stays unknown instead of becoming 0.
+  function tokenUsageOf(sessionId) {
+    const entry = budgetUsage.get(sessionId)
+    return entry === undefined ? undefined : totalOf(entry.totals)
   }
 
   function budgetNodeOf(state) {
@@ -1225,30 +1283,18 @@ export function createEngineAdapter({
   }
 
   // 80% is a report nobody has to answer; 100% pauses the run and asks a person once.
-  // A missing projection reading keeps the budget unknown — no figure is invented.
+  // A seat the host has not reported a sample for yet leaves the budget unknown — no
+  // figure is invented. A finished seat keeps its last figure: the meter is cumulative.
   async function budgetDue() {
     const state = journal.state()
     if (state.status !== 'running') return false
     const limit = Number(state.pipeline?.budget?.tokens ?? 0)
     if (!(limit > 0) || budgetSeats.size === 0) return false
-    const live = new Set()
-    for (const [taskId, mapping] of dispatched) {
-      const task = state.tasks[taskId]
-      if (task !== undefined && ['queued', 'working', 'blocked'].includes(task.status) && typeof mapping.sessionId === 'string') {
-        live.add(mapping.sessionId)
-      }
-    }
     let used = 0
     let measured = false
     for (const sessionId of budgetSeats) {
-      if (!live.has(sessionId) && budgetReadings.has(sessionId)) {
-        measured = true
-        used += budgetReadings.get(sessionId)
-        continue
-      }
-      const value = await tokenUsageOf(sessionId)
+      const value = tokenUsageOf(sessionId)
       if (value === undefined) continue
-      budgetReadings.set(sessionId, value)
       measured = true
       used += value
     }
@@ -1380,8 +1426,10 @@ export function createEngineAdapter({
     }
     gateTimeoutsDue()
     noticeGateChanges()
-    if (await finishDue()) progress = true
+    // Before closing the run: a last turn that pushed the run over its budget must pause
+    // it, not be hidden behind a completed run.
     if (await budgetDue()) progress = true
+    if (await finishDue()) progress = true
     return progress
   }
 
@@ -1411,6 +1459,18 @@ export function createEngineAdapter({
         .catch(error => log(`task event failed: ${error?.message ?? error}`))
         .finally(() => pending.delete(started))
       pending.add(started)
+    })
+    : undefined
+
+  // The budget's meter: the host's session event stream. One listener for every session;
+  // which of them the run is charged for is decided by `budgetSeats` (see `recordUsage`).
+  const unsubscribeUsage = typeof rt?.ctx?.on === 'function'
+    ? rt.ctx.on('session/event', (session, event) => {
+      try {
+        recordUsage(session?.id, event)
+      } catch (error) {
+        log(`token usage meter failed on ${String(event?.type ?? 'an event')}: ${error?.message ?? error}`)
+      }
     })
     : undefined
 
@@ -2163,8 +2223,10 @@ export function createEngineAdapter({
     },
     dispose: () => {
       pump.dispose()
+      budgetUsage.clear()
       rt?.engineGate?.releaseRun?.(gateKey())
       unsubscribe?.()
+      if (typeof unsubscribeUsage === 'function') unsubscribeUsage()
       if (rt?.engines instanceof Map && room?.id !== undefined && rt.engines.get(room.id) === adapter) rt.engines.delete(room.id)
     },
     _internal: { step, hashPath, parseReviewYaml },
