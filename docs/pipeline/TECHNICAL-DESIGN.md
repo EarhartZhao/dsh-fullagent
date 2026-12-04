@@ -184,7 +184,22 @@ depth 3: N = R × (1 + T + T·W)
 - **80%**：发一条非阻塞汇报，**只发一次**（按 `used` 单调递增判）。
 - **100%**：`pause(state)` + `attention.raised{reason:'budget', options:['raise the budget','stop the run']}`，由人决定加预算还是停；已暂停后不重复抛。
 - **面板**：`panel.head.budget` 填真实比例；为 `null` 时不显示预算段。
-- **「加预算」的动作语义尚未拍板**（提高多少、是否自动 resume），本文档暂不定义；拍板后再补。
+
+#### 「加预算」的语义（已拍板：字面翻倍）
+
+对 `reason === 'budget'` 的 attention，答复该问题自己的选项 `raise the budget` 时：
+
+- `limit = 旧 limit × 2`，**自动 resume**；
+- 清掉「已熔断过」的标记，使新 limit 到 100% 时**还会再抛**一条新的 budget attention（问题 id 每次不同）；
+- 记审计事件 `budget.raised`；
+- `apply` 时**同时**更新 `state.budget.limit` 与 `state.pipeline.budget.tokens`——只改前者的话下一轮阈值判断仍按旧值，等于没加；
+- 事件顺序：`attention.answered → budget.raised → run.resumed`。
+
+**结构化拒绝**（**不写任何事件**，问题保持未答复、可再来一次）：不是 `paused`、该问题已答复过（幂等，不重复翻倍）、答复不是该问题的选项、没有 `limit`。
+
+**`stop the run`**：只记录答复，**不恢复、不改 limit**。
+
+**字面翻倍的已知代价（真机实测，不美化）**：「翻倍」按**旧 limit** 翻，而暂停那一刻还有回合在跑、还会继续花钱，所以恢复时 `used` 可能已经远超翻倍后的 limit，于是**立刻再抛一条**，需要连点几次才能继续。实测一例：`limit = 20000`，暂停时 `used = 36341`；翻到 40000 后 `used` 涨到 `111480`，连点 4 次（20000 → 40000 → 80000 → 160000 → 320000）才真正跑起来。这是**字面翻倍的已知代价**（已确认按字面翻倍），不是缺陷；想少点几次就把 limit 设宽些。
 
 **熔断精度与固有过冲（如实记录）**：
 
@@ -226,6 +241,7 @@ depth 3: N = R × (1 + T + T·W)
 | `quota.blocked` / `quota.released` | engine | 排队 |
 | `attention.raised` | task | 结构化提问 |
 | `attention.answered` | conductor | 人已答复 |
+| `budget.raised` | conductor | 「加预算」生效：`{ attentionId, nodeId, from, to, at }`；fold 时同时把 `state.budget.limit` 与 `state.pipeline.budget.tokens` 换成 `to`。与 `attention.answered`、`run.resumed` 按此顺序连续落盘 |
 
 `peer.rejected` 从 **M4 起才真正落盘**：此前 `dialog.js` 已经在发这个事件，但 `events.js` 的枚举里缺常量，落盘的 `kind` 是 `undefined`（碰巧还能命中折叠）。补常量是修 bug，不是新增事件。
 
