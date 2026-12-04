@@ -2,12 +2,12 @@
 // the sessions. Every action takes a snapshot and returns the events that follow from
 // it; `snapshot(events)` replays the same log to the same state.
 import { EVENT, event, fail, result } from './events.js'
-import { descendantsOf, parse } from './graph.js'
+import { DEFAULT_SAMPLE_SIZE, descendantsOf, parse } from './graph.js'
 import { BLOCKED_REASONS, checkActivation, quotaOf } from './quota.js'
 import { changeArtifact, staleEvents } from './gates.js'
 
 export { parse } from './graph.js'
-export { sign, changeArtifact, registerArtifact, verifyBindings } from './gates.js'
+export { sign, changeArtifact, registerArtifact, verifyBindings, selfReviewUnder } from './gates.js'
 export { peer, closePeer, refusePeer } from './dialog.js'
 export { BLOCKED_REASONS, blockedGroupOf, checkDepth } from './quota.js'
 
@@ -99,6 +99,9 @@ export function apply(state, entry) {
           outputs: [...node.outputs],
           dod: node.dod,
           checklist: [...node.checklist],
+          // Self-review is decided at runtime from "who wrote what", so the reviewed node
+          // has to be on the snapshot, not only in the frozen definition.
+          ...(node.reviewOf === undefined ? {} : { reviewOf: node.reviewOf }),
           status: 'pending',
           blockedReason: null,
           attempt: 0,
@@ -198,6 +201,7 @@ export function apply(state, entry) {
         }
         const reportedNode = task.parentTaskId !== null && task.parentTaskId !== undefined ? undefined : state.nodes[task.nodeId]
         if (reportedNode !== undefined) {
+          if (entry.selfReview !== undefined && entry.selfReview !== null) reportedNode.selfReview = entry.selfReview
           if (entry.reportKind === 'blocked') reportedNode.blockedReason = entry.blockedReason ?? 'blocked_external'
           if (entry.reportKind === 'failed') reportedNode.blockedReason = 'failed'
           if (entry.reportKind === 'handback') reportedNode.blockedReason = 'upstream'
@@ -332,7 +336,7 @@ export function apply(state, entry) {
       const gate = state.gates[entry.gateId]
       if (gate !== undefined) {
         gate.state = 'signed'
-        gate.decision = { by: entry.by ?? 'human', at, note: entry.note ?? null, bound: entry.bound ?? [] }
+        gate.decision = { by: entry.by ?? 'human', at, note: entry.note ?? null, bound: entry.bound ?? [], selfReview: entry.selfReview ?? [] }
       }
       break
     }
@@ -970,6 +974,48 @@ function evidenceOk(evidence) {
   return /(^|\s)[^\s:]+:\d+/.test(text) || /exit\s*(code\s*)?\(?-?\d+/i.test(text) || /退出码\s*-?\d+/.test(text)
 }
 
+// How many of a review's checklist items a self-review has to show evidence for:
+// `min(n, max(3, sampleSize, ceil(n / 5)))`. The `min(n, ...)` matters: with a one- or
+// two-item checklist, asking for three samples is impossible (ids are deduplicated) and
+// the review could never pass.
+export function requiredSamples(checklistLength, sampleSize = DEFAULT_SAMPLE_SIZE) {
+  const n = Math.max(0, Number.isFinite(checklistLength) ? Math.trunc(checklistLength) : 0)
+  return Math.min(n, Math.max(DEFAULT_SAMPLE_SIZE, Number.isInteger(sampleSize) ? sampleSize : DEFAULT_SAMPLE_SIZE, Math.ceil(n / 5)))
+}
+
+// Self-review applies to one review node only when the pipeline allows it AND this review
+// really is the author checking their own work. A review node whose owner is somebody else
+// is still an independent review, with the adversarial value that made it worth having.
+export function selfReviewPolicyOf(state, node) {
+  const policy = state.pipeline?.review
+  if (policy?.selfReview !== true) return undefined
+  if (node === undefined || node.kind !== 'review') return undefined
+  const target = state.nodes?.[node.reviewOf]
+  if (target === undefined || target.owner !== node.owner) return undefined
+  return { sampleSize: Number.isInteger(policy.sampleSize) ? policy.sampleSize : DEFAULT_SAMPLE_SIZE, required: requiredSamples(node.checklist?.length ?? 0, policy.sampleSize) }
+}
+
+function checkSamples(node, review, policy) {
+  const sampled = Array.isArray(review?.sampled) ? review.sampled : []
+  const seen = new Set()
+  for (const [index, item] of sampled.entries()) {
+    const id = String(item?.id ?? '')
+    const artifact = String(item?.artifact ?? '')
+    if (id === '') fail('ReviewSampleMissing', `Review "${node.id}" has a sampled entry without an id.`, { nodeId: node.id, index, field: 'id' })
+    if (artifact === '') fail('ReviewSampleMissing', `Review "${node.id}" sample "${id}" does not name the artifact it looked at.`, { nodeId: node.id, index, field: 'artifact' })
+    if (!evidenceOk(item?.evidence)) fail('ReviewSampleMissing', `Review "${node.id}" sample "${id}" needs evidence (file:line or command + exit code).`, { nodeId: node.id, index, field: 'evidence' })
+    if (!(node.checklist ?? []).includes(id)) {
+      fail('ReviewSampleMissing', `Review "${node.id}" sampled "${id}", which is not one of its checklist items.`, { nodeId: node.id, id, allowed: node.checklist ?? [] })
+    }
+    seen.add(id)
+  }
+  if (seen.size < policy.required) {
+    const missing = (node.checklist ?? []).filter(id => !seen.has(id))
+    fail('ReviewSampleMissing', `Review "${node.id}" is a self-review and must sample at least ${policy.required} checklist items; it sampled ${seen.size}.`, { nodeId: node.id, required: policy.required, got: seen.size, missing })
+  }
+  return { sampled: seen.size }
+}
+
 function checkReview(state, node, review) {
   const given = Array.isArray(review?.checklist) ? review.checklist : []
   const byId = new Map()
@@ -993,7 +1039,11 @@ function checkReview(state, node, review) {
     if (!evidenceOk(item?.evidence)) fail('ReviewChecklistIncomplete', `Review item "${id}" needs evidence (file:line or command + exit code).`, { nodeId: node.id, id })
     if (status === 'fail') failed = true
   }
-  return { failed }
+  // The checklist is checked first on purpose: a review that does not even cover its
+  // items must be told that, not that it sampled too few.
+  const policy = selfReviewPolicyOf(state, node)
+  const samples = policy === undefined ? undefined : checkSamples(node, review, policy)
+  return { failed, ...(samples === undefined ? {} : { selfReview: samples }) }
 }
 
 // One report covers all three closures in one step: machine DoD, forbidden rules and
@@ -1101,6 +1151,7 @@ export function report(state, input = {}) {
     evidence: input.evidence ?? null,
     artifacts: [...artifacts].map(([path, sha256]) => ({ path, sha256 })),
     review: input.review ?? null,
+    ...(review?.selfReview === undefined ? {} : { selfReview: review.selfReview }),
     checks,
     forbidden,
     at: now(input),

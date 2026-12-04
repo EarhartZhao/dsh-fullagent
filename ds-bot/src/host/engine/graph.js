@@ -13,6 +13,10 @@ export const SANDBOX_MODES = Object.freeze(['read-only', 'workspace-write', 'dan
 // the frozen definition, so every existing run already carries its own number and no run
 // is made illegal by changing the default here.
 export const DEFAULT_QUOTA = Object.freeze({ tasksPerAgent: 20, workersPerTask: 4, depth: 2, globalRunning: 8 })
+
+// How many checklist items a self-review must actually sample. It is a floor, not a cap:
+// the rule is `min(n, max(3, sampleSize, ceil(n / 5)))` — see `requiredSamples` in core.
+export const DEFAULT_SAMPLE_SIZE = 3
 export const TASKS_MAX = 200
 export const DEFAULT_FORBIDDEN = 'no-upstream-mutation'
 
@@ -152,6 +156,27 @@ export function parse(def) {
     depth: Number.isInteger(quotaInput.depth) ? quotaInput.depth : DEFAULT_QUOTA.depth,
     globalRunning: Number.isInteger(quotaInput.globalRunning) ? quotaInput.globalRunning : DEFAULT_QUOTA.globalRunning,
   }
+  // Self-review is an explicit capability, never a silent change of the old rule: a
+  // pipeline that says nothing keeps "the author may not review their own work". The
+  // policy is written into the frozen definition only when the pipeline declares it, so
+  // every existing definition keeps exactly the shape it had.
+  const reviewInput = def.review
+  let review
+  if (reviewInput !== undefined && reviewInput !== null) {
+    if (typeof reviewInput !== 'object' || Array.isArray(reviewInput)) {
+      fail('IllegalGraph', '"review" must be an object with selfReview and sampleSize.', { field: 'review', value: reviewInput })
+    }
+    const selfReview = reviewInput.selfReview === undefined ? false : reviewInput.selfReview
+    if (typeof selfReview !== 'boolean') {
+      fail('IllegalGraph', '"review.selfReview" must be true or false.', { field: 'selfReview', value: selfReview })
+    }
+    const sampleSize = reviewInput.sampleSize === undefined ? DEFAULT_SAMPLE_SIZE : reviewInput.sampleSize
+    if (!Number.isInteger(sampleSize) || sampleSize < 1) {
+      fail('IllegalGraph', '"review.sampleSize" must be a whole number of at least 1.', { field: 'sampleSize', value: sampleSize })
+    }
+    review = { selfReview, sampleSize }
+  }
+
   // A run-wide token budget. A missing or non-positive number means "no limit": the
   // engine never invents a ceiling a definition did not set.
   const budgetInput = def.budget ?? {}
@@ -263,7 +288,7 @@ export function parse(def) {
         fail('IllegalGraph', `Review "${node.id}" reviews "${node.reviewOf}", which is not one of its needs.`, { node: node.id, reviewOf: node.reviewOf })
       }
       if (target.kind === 'gate') fail('IllegalGraph', `Review "${node.id}" cannot review a gate.`, { node: node.id, reviewOf: node.reviewOf })
-      if (target.owner === node.owner) {
+      if (target.owner === node.owner && review?.selfReview !== true) {
         fail('IllegalGraph', `Review "${node.id}" must not be written by its own author "${node.owner}".`, { node: node.id, owner: node.owner })
       }
     }
@@ -312,6 +337,7 @@ export function parse(def) {
     policyVersion: def.policyVersion === undefined ? Number.isInteger(def.version) ? def.version : 1 : Number(def.policyVersion),
     quota,
     dialog,
+    ...(review === undefined ? {} : { review }),
     ...(budget === undefined ? {} : { budget }),
     dodRegistry,
     forbiddenRegistry,

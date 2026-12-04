@@ -57,9 +57,24 @@ function staleDownstream(state, target, reason) {
   return staleEvents(state, [target, ...descendantsOf(nodesOf(state), target)], target, reason)
 }
 
-function closeGate(nodeId, note, bound) {
+// Which reviews under this gate were the author checking their own work, and how many
+// items each one sampled. Read here, at the moment of signing, so the signature itself
+// carries the fact: a later reader of the run cannot tell self-review from independent
+// review by the shape of anything else.
+export function selfReviewUnder(state, gateId) {
+  const under = ancestorsOf(state.pipeline?.nodes ?? [], gateId)
+  const out = []
+  for (const [nodeId, node] of Object.entries(state.nodes ?? {})) {
+    if (node?.kind !== 'review' || node.selfReview === null || node.selfReview === undefined) continue
+    if (!under.has(nodeId)) continue
+    out.push({ nodeId, sampled: node.selfReview.sampled ?? 0 })
+  }
+  return out.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0))
+}
+
+function closeGate(state, nodeId, note, bound) {
   return [
-    event(EVENT.GATE_SIGNED, { gateId: nodeId, by: 'human', bound, ...(note === undefined ? {} : { note }) }),
+    event(EVENT.GATE_SIGNED, { gateId: nodeId, by: 'human', bound, selfReview: selfReviewUnder(state, nodeId), ...(note === undefined ? {} : { note }) }),
     event(EVENT.NODE_COMPLETED, { nodeId, gateId: nodeId, by: 'human', bound }),
   ]
 }
@@ -112,7 +127,7 @@ export function sign(state, input = {}) {
         fail('StaleArtifact', `Artifact "${item.path}" changed after the signature was prepared.`, { gateId, path: item.path })
       }
     }
-    return result(closeGate(gateId, input.note === undefined ? undefined : String(input.note), bound), { accepted: true, decision, gateId })
+    return result(closeGate(state, gateId, input.note === undefined ? undefined : String(input.note), bound), { accepted: true, decision, gateId })
   }
   if (decision !== 'reject') fail('IllegalTransition', `Unknown gate decision "${decision}".`, { gateId, decision })
   const target = String(input.rejectTarget ?? input.target ?? '')

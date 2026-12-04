@@ -84,12 +84,14 @@ export function hashPath(path) {
   return sha256(lines.join('\n'))
 }
 
-// The narrow review schema: checklist items with id, status and evidence. Anything
-// outside it is a malformed review, not something to guess at.
+// The narrow review schema: checklist items with id, status and evidence, plus the
+// `sampled` list a self-review must carry (id, artifact, evidence). Sections are read
+// wherever they sit; anything outside the schema is a malformed review, not a guess.
 export function parseReviewYaml(text) {
   const checklist = []
+  const sampled = []
+  let section = null
   let current = null
-  let inChecklist = false
   const unquote = value => {
     const trimmed = String(value ?? '').trim()
     const quoted = trimmed.match(/^(['"])(.*)\1$/)
@@ -98,26 +100,26 @@ export function parseReviewYaml(text) {
   for (const raw of String(text).split('\n')) {
     const line = raw.replace(/\s+$/, '')
     if (/^\s*(#.*)?$/.test(line)) continue
-    if (!inChecklist) {
-      // The section may sit anywhere in the file: agents write findings first and the
-      // checklist last, or the other way round.
-      if (/^checklist\s*:\s*$/.test(line)) inChecklist = true
+    // A top-level key opens a section; any key this schema does not read ends the one we
+    // were in, so `findings:` after the checklist cannot leak in as checklist items.
+    const top = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*:(.*)$/)
+    if (top !== null) {
+      section = top[2].trim() === '' && (top[1] === 'checklist' || top[1] === 'sampled') ? top[1] : 'other'
+      current = null
       continue
     }
-    // A new top-level key (`findings:`, `strengths:`, …) ends the checklist. Without
-    // this, their `- id:` items were read as extra checklist entries.
-    if (/^[A-Za-z_][A-Za-z0-9_]*\s*:/.test(line)) break
+    if (section !== 'checklist' && section !== 'sampled') continue
     const start = line.match(/^\s*-\s+id\s*:\s*(.+)$/)
     if (start !== null) {
       current = { id: unquote(start[1]) }
-      checklist.push(current)
+      ;(section === 'checklist' ? checklist : sampled).push(current)
       continue
     }
-    const pair = line.match(/^\s+(id|status|evidence)\s*:\s*(.*)$/)
+    const pair = line.match(/^\s+(id|status|evidence|artifact)\s*:\s*(.*)$/)
     if (pair !== null && current !== null) current[pair[1]] = unquote(pair[2])
   }
   if (checklist.length === 0) throw new Error('reviews/<node>.yaml needs a checklist with at least one item')
-  return { checklist }
+  return { checklist, ...(sampled.length === 0 ? {} : { sampled }) }
 }
 
 function defaultRunCheck({ cmd, cwd, timeoutMs }) {
@@ -155,6 +157,22 @@ function peerHint(taskId, state, node) {
   return lines.join('\n')
 }
 
+// A self-review has to show what it actually looked at: the engine refuses the report
+// without it, so the brief must say the rule, the count and the three keys. Saying it
+// only in the error would make the agent find out by failing.
+function sampleRuleOf(state, node) {
+  const policy = core.selfReviewPolicyOf(state, node)
+  if (policy === undefined) return ''
+  return `
+
+This is a self-review: you wrote the work you are reviewing, so the engine requires sample evidence. Add a "sampled:" list with at least ${policy.required} entries, one per checklist item you actually opened:
+  sampled:
+    - id: <one of the checklist ids above, verbatim>
+      artifact: <the file you opened>
+      evidence: <path:line, or command + exit code>
+Writing fewer than ${policy.required}, or naming an id that is not in the checklist, makes the engine refuse this report.`
+}
+
 function renderBrief({ pipeline, state, node, workDir, artifacts, taskId }) {
   const manager = node.mode === 'manager'
   const lines = []
@@ -190,7 +208,7 @@ function renderBrief({ pipeline, state, node, workDir, artifacts, taskId }) {
     node.kind === 'review'
       ? `Review the upstream work of "${node.reviewOf}". Write reviews/${node.id}.yaml with exactly these checklist ids, verbatim: ${node.checklist.join(', ')}.
 Each item is three lines: "- id: <id>", "status: pass|fail", "evidence: <path:line or command + exit code>". No item may be missing or added.
-The checklist block may appear anywhere in the file; any other top-level key (for example "findings:" or "strengths:") ends it, so put other sections before or after — putting the checklist last is simplest.`
+The checklist block may appear anywhere in the file; any other top-level key (for example "findings:" or "strengths:") ends it, so put other sections before or after — putting the checklist last is simplest.${sampleRuleOf(state, node)}`
       : manager
         ? [
             'You are the manager of this node: do not do the detailed work yourself.',
@@ -441,7 +459,12 @@ export function createEngineAdapter({
         ifRejected: gate.ask.map(item => item.ifRejected),
         hashPreview: bound.map(item => shortHash(item.sha256)).join(' · '),
         changed: changedPaths.size > 0,
-        decision: gate.decision === null ? null : { by: gate.decision.by, note: gate.decision.note ?? null },
+        // Who reviewed self-authored work under this gate, and how much each sampled. On
+        // the card before a decision, because that is when a person needs it.
+        selfReview: core.selfReviewUnder(state, gate.id),
+        decision: gate.decision === null
+          ? null
+          : { by: gate.decision.by, note: gate.decision.note ?? null, selfReview: gate.decision.selfReview ?? [] },
       }
     })
     const attention = Object.values(state.attention)
@@ -1116,7 +1139,7 @@ export function createEngineAdapter({
       return true
     }
     log(`task ${taskId} of node ${node.id} is hung: ${reason}; judging the files`)
-    const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
+    const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'ReviewSampleMissing', 'StaleArtifact']
     let failure
     try {
       const { artifacts, checks, forbidden, review } = judgeNode(node)
@@ -2038,7 +2061,7 @@ export function createEngineAdapter({
       await pump.pump()
       return { accepted: true, nodeId, events: produced, checks, forbidden, view: sync() }
     } catch (error) {
-      const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
+      const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'ReviewSampleMissing', 'StaleArtifact']
       if (!expected.includes(error?.code)) throw error
       return { accepted: false, nodeId, code: error.code, message: error.message, ...error.details, checks, forbidden, view: sync() }
     }
@@ -2061,7 +2084,7 @@ export function createEngineAdapter({
       throw Object.assign(new Error(`Task ${mapping.rtTaskId} is still ${hostTask.status}; harvest would end live work. Wait for it, or stop it first.`), { code: 'IllegalTransition' })
     }
     const { artifacts, missing, checks, forbidden, review } = judgeNode(node)
-    const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'StaleArtifact']
+    const expected = ['DoDNotMet', 'DoDScriptMissing', 'ForbiddenHit', 'ForbiddenUnregistered', 'ArtifactClosureBroken', 'ReviewChecklistIncomplete', 'ReviewSampleMissing', 'StaleArtifact']
     try {
       const produced = commit((snapshot) => core.harvest(snapshot, {
         nodeId,
