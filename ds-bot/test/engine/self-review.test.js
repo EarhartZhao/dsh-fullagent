@@ -203,16 +203,25 @@ test('[SR-R7] 下限 = min(清单条数, max(3, sampleSize, ceil(清单 20%)))',
   assert.equal(twenty.error?.code, 'ReviewSampleMissing')
   assert.equal(twenty.error.details?.required, 4, '20% 规则压不下去')
 
-  // 显式 sampleSize: 6 → required 6
-  const w6 = await started(t, [work('W', 'pm'), review('R', 'pm', 'W')], { review: { selfReview: true, sampleSize: 6 } })
+  // 显式 sampleSize: 6 + 10 条清单 → required 6：抽 6 条通过，抽 5 条拒且 missing 正确。
+  // 这里必须用 ≥6 条的清单：拿 3 条清单要求 6 条会被 min(n, …) 夹回 3，抽满就该过。
+  const ten = Array.from({ length: 10 }, (_, index) => `t${index + 1}`)
+  const w6 = await started(t, [work('W', 'pm'), review('R', 'pm', 'W', ten)], { review: { selfReview: true, sampleSize: 6 } })
   prepare(w6, 'W')
   activate(w6, 'R')
-  const six = ready(w6, 'R', { review: { checklist: checklist(), sampled: sampled(CHECK) } })
-  assert.equal(six.error?.code, 'ReviewSampleMissing')
-  assert.equal(six.error.details?.required, 6, 'sampleSize 是下限且可以抬高')
+  const sixOk = ready(w6, 'R', { review: { checklist: checklist(ten), sampled: sampled(ten.slice(0, 6)) } })
+  assert.equal(sixOk.error, undefined, `抽满 6 条应通过: ${sixOk.error?.code ?? ''}`)
+
+  const w6b = await started(t, [work('W', 'pm'), review('R', 'pm', 'W', ten)], { review: { selfReview: true, sampleSize: 6 } })
+  prepare(w6b, 'W')
+  activate(w6b, 'R')
+  const sixShort = ready(w6b, 'R', { review: { checklist: checklist(ten), sampled: sampled(ten.slice(0, 5)) } })
+  assert.equal(sixShort.error?.code, 'ReviewSampleMissing')
+  assert.equal(sixShort.error.details?.required, 6, 'sampleSize 是下限且可以抬高')
+  assert.equal(sixShort.error.details?.got, 5)
+  assert.deepEqual(sixShort.error.details?.missing, ten.slice(5), 'missing 列全部没抽到的清单 id，不止凑够下限的那一条')
 
   // 显式 sampleSize: 1 + 10 条清单 → 仍 3（全局下限 3 不可压）
-  const ten = Array.from({ length: 10 }, (_, index) => `t${index + 1}`)
   const w1 = await started(t, [work('W', 'pm'), review('R', 'pm', 'W', ten)], { review: { selfReview: true, sampleSize: 1 } })
   prepare(w1, 'W')
   activate(w1, 'R')
