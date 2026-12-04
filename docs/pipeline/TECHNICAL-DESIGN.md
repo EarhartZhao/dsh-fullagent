@@ -566,6 +566,17 @@ M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker 
 - **升级**：`state.escalations` **每条链一条**，同时含发起方 `owner` 与目标方 `toOwner`；房间再发**一条**非阻塞通知（按"新升级出现"判，只发一次）。
 - 目标 task 存在但本进程没有它的席位 → `no-session` 拒绝并升级，不许静默丢。
 
+#### 投递方式（真机修正）
+
+- **目标回合正在跑** → 用 `steer: true`（DSH 专门用来切进正在跑的回合的那一门），消息落在**当轮**里。
+- **目标空闲** → 仍用 follow-up（下一回合注入）。
+
+**为什么不能只用 follow-up**：任务席位往往一轮就答完并结算，下一回合那条消息会被 DSH 的 inbox splice 丢掉——**目标从头到尾没收到**。真机证据：B 的 turn 2 里 `agent/inbox/spliced` 把队列里那 1 条 `removedCount: 1` 掉，第二回合 22ms 就结束，消息从未被读到。
+
+审计与口径不变：先落 `peer.message` 再投一次；投递失败只记日志、不回滚事件。
+
+**真机验证口径**：验证「收到了」必须看**目标会话里那条 `user/message`**——真机上它夹在 `turn/start`（seq 6）与 `turn/end`（seq 46）之间、seq 27，当轮推理直接引用了口令。**不能只看产物内容**：产物可能是 agent 自己从 `events.jsonl` 抄的，第一次真机验证就踩过这个坑——brief 把口令写在公共位置，B 去读 `events.jsonl` 后写进产物，`b2.md` 里虽然有话，却不是投递来的。
+
 ### 9.3 升级
 
 `BudgetExceeded` 是信号不是错误：两个 Task 谈不拢 → 角色 Agent 裁决 → 裁不了上 Conductor → 再上人（走 §11）。
