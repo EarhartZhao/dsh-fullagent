@@ -1117,6 +1117,10 @@ export function createEngineAdapter({
     if (gate === undefined || typeof gate.acquire !== 'function') return false
     const state = journal.state()
     const runId = gateKey()
+    // A paused, failed or completed run holds nothing. Releasing first and returning here
+    // also keeps a finished run from adopting a slot in the same pass it releases it:
+    // that pair reported progress for ever and spun the whole host.
+    if (state.status !== 'running') return (gate.releaseRun?.(runId) ?? 0) > 0
     let changed = false
     for (const node of Object.values(state.nodes ?? {})) {
       if (node.kind === 'gate') continue
@@ -1140,10 +1144,6 @@ export function createEngineAdapter({
         gate.adopt?.(runId, node.id)
         changed = true
       }
-    }
-    if (state.status !== 'running') {
-      // A paused, failed or completed run holds nothing: the host is free for the rest.
-      if ((gate.releaseRun?.(runId) ?? 0) > 0) changed = true
     }
     return changed
   }
@@ -1371,6 +1371,12 @@ export function createEngineAdapter({
   const pump = createPump({
     step,
     onError: error => log(`pump failed: ${error?.stack ?? error}`),
+    // A round that never settles is cut, not allowed to eat the host: the next event or
+    // timer starts a new one, and this line is the evidence that something did.
+    onStuck: ({ streak }) => {
+      const state = journal.state()
+      log(`pump stopped after ${streak} progress passes without settling (run ${state.runId}, status ${state.status}, seq ${state.seq}); the next wake starts a new round`)
+    },
     now,
     ...(setTimer === undefined ? {} : { setTimer }),
     ...(clearTimer === undefined ? {} : { clearTimer }),

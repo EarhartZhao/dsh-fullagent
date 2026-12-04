@@ -3,9 +3,16 @@
 // is already running; `step` is called again until it reports no progress and no wake
 // arrived meanwhile. A caller that wakes a running pump waits for that run to settle,
 // so "pump, then assert" works no matter which entry woke it.
+// A step that keeps reporting progress without ever settling used to spin one core and
+// grow the heap until the host died: one finished run adopting a slot in the same pass it
+// released it was enough. One round is capped; a later wake starts a fresh one.
+export const MAX_STEP_STREAK = 1000
+
 export function createPump({
   step,
   onError,
+  onStuck,
+  maxConsecutiveProgress = MAX_STEP_STREAK,
   now = () => Date.now(),
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = handle => clearTimeout(handle),
@@ -21,9 +28,24 @@ export function createPump({
   async function run() {
     try {
       let progress = true
+      let streak = 0
       while (!disposed && (again || progress)) {
         again = false
         progress = (await step()) === true
+        streak = progress ? streak + 1 : 0
+        if (progress && maxConsecutiveProgress > 0 && streak >= maxConsecutiveProgress) {
+          const info = { streak, max: maxConsecutiveProgress, deadline }
+          if (onStuck !== undefined) {
+            try {
+              onStuck(info)
+            } catch {
+              // a broken reporter must not keep the loop alive
+            }
+          } else {
+            throw new Error(`pump step reported progress ${streak} times in a row without settling`)
+          }
+          break
+        }
       }
     } catch (error) {
       if (onError !== undefined) onError(error)
