@@ -1,5 +1,7 @@
 # M4 计划：多 Run、全局门与预算
 
+**状态（2026-12-04）**：执行中。host 级全局门与 token 熔断在 `feat/m4-lifecycle` 上实施。
+
 **目标**：一个宿主里同时跑多个 run 时不互相打架；横向对话有预算；token 超支能熔断。
 
 **前置**：main 已含 M1–M3b + 真跑批的 15 个修复（85 提交）；run 收尾在 `feat/m4-lifecycle`（`eebbcba`）。

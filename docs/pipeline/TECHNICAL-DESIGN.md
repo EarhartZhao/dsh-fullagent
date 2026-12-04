@@ -110,8 +110,10 @@
 | 角色 Agent 同时持有 Task `T` | 20 | 30 | 每角色 |
 | 每 Task 的 Worker `W` | 4 | 8 | 每 Task |
 | 深度 `D` | 3 | 4 | 角色 → Task → Worker → 孙 |
-| 全局同时调模型的轮次 | 8（压测后调） | —— | 全局，超出排队 |
-| 每 Run token 预算 | 按项目定 | —— | 超支熔断 |
+| 全局同时调模型的轮次 | `clamp(物理核数, 4, 16)`（本机 8） | —— | **host 级**，所有 run 共享；超出按申请时刻 FIFO 排队 |
+| 每 Run token 预算 | 按项目定 | —— | 超支熔断（§4.6） |
+
+**host 级全局门（M4 修掉）**：pipeline 里的 `globalRunning` 降级为「该 run 自己的上限」，实际生效 = `min(run 上限, host 上限)`；host 上限默认 `clamp(物理核数, 4, 16)`，可由 `engineHost` 的 options 覆盖。M3b 之前这个门是**每 run 各算一份**——两个房间各 8 就是实际 16，跟"全局 8"不是一回事。host 进程重启后计数归零，但必须从「各 run 当前在跑的任务数」重建初始值，否则重启瞬间就会超限。
 
 **会话总数公式**（v1.1 修正：原文的 606/1626 只在特定假设下成立）：
 
@@ -173,6 +175,14 @@ depth 3: N = R × (1 + T + T·W)
 2. **为什么不做"路径字符串检查"**：那是提示词自律的另一种形态，模型换个写法就绕过去了。DSH 的 fence 在工具层统一生效，fs 与 bash 两个族同一套 policy。
 3. **工具白名单**：引擎任务会话统一拒 `task_*`、`group_goal`、`ask_user`、`show_view`、`browser_handoff`、`schedule_*`、`request_secret`；worker 额外不挂 `worker_spawn` / `worker_list`（manager 仍有）。Bot 自己的会话不受这条影响。
 4. **拒绝之后**：返回 DSH 原生的 `FS_SANDBOX_DENIED`，**不包装成"提示"**；worker 因此失败 → `task.reported{failed}`，由 Task Agent 处置，不自动重试同一个越权动作。引擎**不许**把它当"环境问题"忽略——它就是失败。
+
+### 4.6 token 预算与熔断（M4）
+
+- **数据源**：DSH 的 `sessionProjections.tokenUsage`，按 task 的 session 取——**只信宿主，不信 agent 自述**。取不到就跳过，**不编数字**。
+- **limit**：pipeline 的 `budget.tokens`；没配就不限。
+- **80%**：发一条非阻塞汇报，**只发一次**（按 `used` 单调递增判）。
+- **100%**：`pause(state)` + `attention.raised{reason:'budget', options:['raise the budget','stop the run']}`，由人决定加预算还是停；已暂停后不重复抛。
+- **面板**：`panel.head.budget` 填真实比例；为 `null` 时不显示预算段。
 
 ---
 
@@ -512,9 +522,12 @@ Task Agent 之间必须经引擎中转（限流、审计、防死循环）。
 
 | 预算 | 默认 | 超限 |
 |---|---|---|
-| 单链最大轮数 | 6 | 升级角色 Agent |
+| 单链最大轮数（root 链） | 6 | 升级角色 Agent |
 | 每对 Task 每日消息 | 20 | 拒绝，提示走角色 Agent |
+| 单次跨跳（hop） | 8 | 同上 |
 | 每 Task 每日对话总数 | 60 | 同上 |
+
+以上是 `dialog.js` 里 `peer()` 的**已实现默认值**（pair 20 / root 6 / hop 8 / task 60）。M4 起补上入口：task 会话拿到 `peer_send` 工具，**投递由引擎中转**（不直连对方会话），落一条 `peer.message` 事件；超限返回 `PEER_REJECTED` 并升级给双方角色 Agent，不是静默丢弃。
 
 ### 9.3 升级
 
