@@ -22,6 +22,9 @@ export const EVENT = Object.freeze({
   GATE_REJECTED: 'gate.rejected',
   GATE_REOPENED: 'gate.reopened',
   PEER_MESSAGE: 'peer.message',
+  // `dialog.js` has always emitted this refusal; the name was missing, so the journal
+  // recorded an event with no kind at all.
+  PEER_REJECTED: 'peer.rejected',
   PEER_CLOSED: 'peer.closed',
   QUOTA_BLOCKED: 'quota.blocked',
   QUOTA_RELEASED: 'quota.released',

@@ -143,7 +143,19 @@ function fillCommand(cmd, { artifact, dir, needs = [] }) {
     .replaceAll('{needs}', shellQuote(needs.join(',')))
 }
 
-function renderBrief({ pipeline, state, node, workDir, artifacts }) {
+// How a task reaches another task of the run: its own id, the seats of its upstream
+// nodes, and the one tool that relays a message through the engine.
+function peerHint(taskId, state, node) {
+  const seats = (node.needs ?? [])
+    .map(need => [need, state.nodes?.[need]?.taskId])
+    .filter(([, id]) => typeof id === 'string' && id !== '')
+    .map(([need, id]) => `${need}=${id}`)
+  const lines = [`You are engine task "${taskId}". To ask another task of this run something, use peer_send({ to, text, path }) with your own task id last in the path; the engine relays it and applies the talk budget.`]
+  if (seats.length > 0) lines.push(`Upstream task seats: ${seats.join(', ')}.`)
+  return lines.join('\n')
+}
+
+function renderBrief({ pipeline, state, node, workDir, artifacts, taskId }) {
   const manager = node.mode === 'manager'
   const lines = []
   // The request comes first so an agent that reads only the top of the brief still
@@ -190,6 +202,7 @@ The checklist block may appear anywhere in the file; any other top-level key (fo
         : `Write exactly these outputs, no more and no less: ${node.outputs.join(', ')}.`,
     node.needs.length > 0 ? `This node needs: ${node.needs.join(', ')}. Read their outputs before you start.` : 'This is a root node; no upstream work.',
   )
+  if (typeof taskId === 'string' && taskId !== '') lines.push(peerHint(taskId, state, node))
   if (artifacts.length > 0) {
     lines.push('Upstream artifacts already accepted:')
     for (const item of artifacts) {
@@ -617,6 +630,7 @@ export function createEngineAdapter({
           taskRecord?.brief ? String(taskRecord.brief) : '',
           `Work inside ${workdir}. Write only the files this task needs; the manager aggregates them.`,
           'When done, end your turn with a short summary. The engine relays it to the manager.',
+          peerHint(effect.taskId, state, node),
         ].filter(Boolean).join('\n')
       : renderBrief({
           pipeline: state.pipeline,
@@ -624,6 +638,7 @@ export function createEngineAdapter({
           node,
           workDir: workdir,
           artifacts: upstreamArtifacts(state, node),
+          taskId: effect.taskId,
         })
     const continuation = Array.isArray(effect.continuation) ? effect.continuation : undefined
     const finalBrief = continuation === undefined
@@ -666,7 +681,7 @@ export function createEngineAdapter({
     dispatching.delete(effect.taskId)
     active = true
     saveMap()
-    // Only a manager can spawn workers, so only a manager session gets the tools: a
+    // Only a manager can spawn workers, so only a manager session gets those tools: a
     // worker seeing worker_spawn would be an invitation the core would refuse anyway.
     if ((effect.mode ?? node.mode) === 'manager') {
       try {
@@ -674,6 +689,12 @@ export function createEngineAdapter({
       } catch (error) {
         log(`worker tools for ${effect.taskId} not attached: ${error?.message ?? error}`)
       }
+    }
+    // Every seat may talk to the other tasks of the run; the engine relays it.
+    try {
+      await rt?.attachPeerTools?.(started?.sessionId ?? sessionId)
+    } catch (error) {
+      log(`peer tools for ${effect.taskId} not attached: ${error?.message ?? error}`)
     }
     return rtTaskId
   }
@@ -1965,6 +1986,91 @@ export function createEngineAdapter({
     return false
   }
 
+  // ---- lateral task-to-task messages (M4) ---------------------------------------
+  // A task agent talks to another task agent through the engine, never directly: the
+  // core checks the causal chain and the budgets, the journal records the message, and
+  // only then is it delivered once into the target seat. A refusal is an event too, so
+  // it cannot look like a delivery, and the run's escalations keep it visible.
+  async function peerSend(fromTaskId, input = {}) {
+    const from = String(fromTaskId ?? '')
+    const to = String(input.to ?? '').trim()
+    const text = String(input.text ?? '').trim()
+    if (to === '') return { ok: false, code: 'bot/invalid', message: 'peer_send needs the engine task id of the recipient.' }
+    if (text === '') return { ok: false, code: 'bot/invalid', message: 'peer_send needs a non-empty text.' }
+    if (from === '') return { ok: false, code: 'NotEngineTask', message: 'peer_send only works inside a task the engine started.' }
+    const requested = Array.isArray(input.path) ? input.path.map(String).filter(id => id !== '') : []
+    const path = requested.length > 0 ? requested : [from]
+    // A one-hop path opens an exchange; a longer one continues it, so it is a reply
+    // unless the caller says otherwise.
+    const kind = input.kind === 'request' || input.kind === 'reply' ? input.kind : (path.length > 1 ? 'reply' : 'request')
+    const target = dispatched.get(to)
+    const before = journal.state().escalations?.length ?? 0
+    // A chain that visits a task twice is a loop, however plausible the edges look: the
+    // core's own budget check allows a chain to walk back and forth, the tool does not.
+    const seen = new Set()
+    const loops = path.some(id => (seen.has(id) ? true : (seen.add(id), false)))
+    const written = commit((snapshot) => (loops
+      ? core.refusePeer(snapshot, { from, to, kind, path, text, reason: 'cycle' })
+      : core.peer(snapshot, { from, to, kind, path, text, targetReady: target?.sessionId !== undefined })))
+    if (written.accepted === false) {
+      const reason = String(written.reason ?? 'refused')
+      log(`peer message ${from} -> ${to} refused: ${reason}`)
+      // One escalation per chain: the core records it, this only tells the room once.
+      if ((journal.state().escalations?.length ?? 0) > before) {
+        const state = journal.state()
+        const entry = state.escalations.at(-1)
+        const who = [entry?.owner, entry?.toOwner].filter(name => typeof name === 'string' && name !== '')
+        notifyPeerEscalation(from, to, reason, who)
+      }
+      sync()
+      await persist()
+      return {
+        ok: false,
+        // The reason is the code a caller branches on; PEER_REJECTED names the refusal
+        // class so one check still catches every limit.
+        code: reason,
+        error: 'PEER_REJECTED',
+        reason,
+        message: `peer_send was refused: ${reason}. Escalate to your role agent instead of retrying.`,
+      }
+    }
+    // Accepted: the event is the audit record and stays even if delivery fails; the
+    // target is told once, in its own seat.
+    const delivered = await deliverPeer(to, from, text)
+    if (!delivered) log(`peer message ${from} -> ${to} recorded but not delivered: no seat to deliver to`)
+    sync()
+    await persist()
+    return { ok: true, taskId: to, kind, hop: written.hop ?? path.length + 1 }
+  }
+
+  async function deliverPeer(to, from, text) {
+    const mapping = dispatched.get(to)
+    if (mapping?.sessionId === undefined) return false
+    if (typeof rt?.deliver !== 'function') return false
+    try {
+      await rt.deliver({
+        ...(dispatched.get(from)?.botId === undefined ? {} : { fromId: dispatched.get(from).botId }),
+        toId: mapping.botId,
+        sessionId: mapping.sessionId,
+        role: 'task-report',
+        taskId: mapping.rtTaskId,
+        recordExchange: false,
+        text: `A message from another task of this run (${from}):\n${text}`,
+      })
+      return true
+    } catch (error) {
+      log(`delivering the peer message ${from} -> ${to} failed: ${error?.message ?? error}`)
+      return false
+    }
+  }
+
+  // The role agents of both ends hear about a refused exchange once per chain. The
+  // escalation entry is the record; this is the sentence a person in the room reads.
+  function notifyPeerEscalation(from, to, reason, owners) {
+    const who = owners.length === 0 ? '双方角色 agent' : owners.join(' 与 ')
+    notifyUser(`Task ${from} 与 Task ${to} 的对话被引擎拒绝（${reason}）：请 ${who} 决定是继续、换路径还是上 Conductor。`)
+  }
+
   // The worker_spawn tool calls `requestWorker`; the alias is the natural shape a
   // host or a caller may expect from the core API's name.
   const requestWorker = async (parentTaskId, input = {}) => {
@@ -2012,6 +2118,9 @@ export function createEngineAdapter({
     // worker_spawn commits the event and lets the pump dispatch; a quota refusal
     // commits nothing, so no session is created for a rejected worker.
     requestWorker,
+    // peer_send: the engine validates the chain and the budgets, records the message,
+    // and only then relays it to the other task's own seat.
+    peerSend,
     workersOf: parentTaskId => {
       const state = journal.state()
       const parent = state.tasks[parentTaskId]

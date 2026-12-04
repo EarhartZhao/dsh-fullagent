@@ -32,6 +32,9 @@ export function peer(state, input = {}) {
   const text = String(input.text ?? '')
   const base = { from, to, messageKind: kind, path, text }
   if (state.tasks[from] === undefined || state.tasks[to] === undefined) return refusal(base, 'unknown-task')
+  // A task the engine cannot reach would make the sender believe it was heard. The
+  // adapter passes the fact; a caller that does not know (core tests) leaves it out.
+  if (input.targetReady === false) return refusal(base, 'no-session')
   if (path.length === 0) return refusal(base, 'path-invalid')
   const rootId = path[0]
   let root = state.roots[rootId]
@@ -65,6 +68,21 @@ export function peer(state, input = {}) {
     [event(EVENT.PEER_MESSAGE, { ...base, rootId, hop: path.length })],
     { accepted: true, rootId },
   )
+}
+
+// A refusal the tool entry makes before a chain reaches `peer()`: a chain that visits a
+// task twice is a loop no budget should have to catch. Same event, so the refusal is
+// audited and escalates like every other one.
+export function refusePeer(state, input = {}) {
+  const from = String(input.from ?? '')
+  const to = String(input.to ?? '')
+  const path = Array.isArray(input.path) ? input.path.map(String) : []
+  const kind = input.kind === 'reply' ? 'reply' : 'request'
+  const reason = String(input.reason ?? 'path-invalid')
+  return result([event(EVENT.PEER_REJECTED, {
+    from, to, messageKind: kind, path, text: String(input.text ?? ''),
+    reason, rootId: input.rootId ?? path[0] ?? undefined,
+  })], { accepted: false, reason })
 }
 
 export function closePeer(state, { rootId, reason = 'closed' } = {}) {

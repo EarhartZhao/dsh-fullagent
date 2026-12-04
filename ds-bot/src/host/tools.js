@@ -92,8 +92,28 @@ function installWorkerTools(rt) {
       return JSON.stringify(info ?? { ok: false, code: 'NotEngineTask' })
     },
   })
-  const defs = [spawn, list]
-  rt.attachWorkerTools = async (sessionId) => {
+  // Lateral messages between the tasks of one run. Registered on every engine task
+  // session; the adapter owns the validation, the audit event and the delivery, so the
+  // tool is only a typed door to it.
+  const peer = defineTool({
+    name: 'peer_send',
+    description: 'Send a message to another task of this run. The engine records it in the run journal and relays it to that task; tasks never talk directly. Pass `path`, the causal chain of task ids oldest first ending with your own (the first message is [yourTaskId]; a reply appends the speaker, so the answer to [you, them] is [you, them, you]). `kind` defaults to request for a one-id path and reply otherwise. A refusal returns { ok: false, code: "<reason>", error: "PEER_REJECTED" } where the code names the limit (pair-limit, root-limit, hop-limit, task-limit, cycle, path-invalid, unknown-task, no-session); escalate to your role agent instead of retrying.',
+    parameters: {
+      to: { type: 'string', required: true, description: 'Engine task id of the recipient, for example "S4-build-frontend#2"' },
+      text: { type: 'string', required: true, description: 'The message' },
+      path: { type: 'array', required: true, items: { type: 'string' }, description: 'Causal chain of engine task ids, oldest first, ending with your own task id' },
+      kind: { type: 'string', enum: ['request', 'reply'], description: 'Optional; inferred from path when omitted' },
+    },
+    output,
+    async execute(args, exec) {
+      const found = rt.pipelineTaskOf?.(exec.agent?.id)
+      if (found === undefined) return JSON.stringify({ ok: false, code: 'NotEngineTask' })
+      return JSON.stringify(await found.adapter.peerSend(found.engineTaskId, {
+        to: args?.to, text: args?.text, path: args?.path, kind: args?.kind,
+      }))
+    },
+  })
+  const register = async (sessionId, defs) => {
     if (typeof sessionId !== 'string' || sessionId === '') return false
     let agent = ctx.get?.('agents')?.get?.(sessionId)
     if (agent === undefined && typeof rt.resolveAgent === 'function') {
@@ -107,12 +127,14 @@ function installWorkerTools(rt) {
         added += 1
       } catch (error) {
         if (!/already registered/i.test(String(error?.message ?? error))) {
-          rt.warn('ds-bot: worker tool %s not added to %s: %s', def.name, sessionId, error)
+          rt.warn('ds-bot: engine tool %s not added to %s: %s', def.name, sessionId, error)
         }
       }
     }
     return added > 0
   }
+  rt.attachWorkerTools = sessionId => register(sessionId, [spawn, list])
+  rt.attachPeerTools = sessionId => register(sessionId, [peer])
 }
 
 export function install(rt) {
@@ -1430,6 +1452,9 @@ export function install(rt) {
     if (exec.name === 'worker_spawn' || exec.name === 'worker_list') {
       if (engineTask === undefined) return 'worker_spawn and worker_list only work inside a task the engine started.'
       if (engineTask.mode !== 'manager') return 'Only the manager task of a node can use worker_spawn and worker_list.'
+    }
+    if (exec.name === 'peer_send' && engineTask === undefined) {
+      return 'peer_send only works inside a task the engine started: tasks of a run talk to each other through the engine.'
     }
     if (engineTask !== undefined) {
       if (ENGINE_TASK_DENIED.has(exec.name) || exec.name.startsWith('task_') || exec.name.startsWith('schedule_')) {

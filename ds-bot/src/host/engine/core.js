@@ -8,7 +8,7 @@ import { changeArtifact, staleEvents } from './gates.js'
 
 export { parse } from './graph.js'
 export { sign, changeArtifact, registerArtifact, verifyBindings } from './gates.js'
-export { peer, closePeer } from './dialog.js'
+export { peer, closePeer, refusePeer } from './dialog.js'
 export { BLOCKED_REASONS, blockedGroupOf, checkDepth } from './quota.js'
 
 const TASK_ACTIVE = new Set(['queued', 'working', 'reported', 'blocked', 'lost'])
@@ -382,6 +382,10 @@ export function apply(state, entry) {
           role: task?.owner ?? null,
           rootId: entry.rootId,
           reason: entry.reason,
+          // The other end of the exchange: a refusal concerns both role agents, and
+          // recording it here keeps one escalation entry per chain.
+          to: entry.to ?? null,
+          toOwner: state.tasks[entry.to]?.owner ?? null,
           at,
         })
       }
