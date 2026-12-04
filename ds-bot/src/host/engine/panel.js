@@ -174,12 +174,18 @@ export function panel(state = {}, { now, stalled } = {}) {
   const workers = ended
     ? 0
     : Object.values(state.tasks ?? {}).filter(task => (task.parentTaskId ?? null) !== null && task.blockedReason === 'quota').length
+  // Blocked because a person stopped it, which is a different thing from the agent
+  // reporting a block: both wait for a person, but only one of them was that person's call.
+  const interrupted = ended
+    ? 0
+    : nodes.filter(node => node.status === 'blocked' && node.interrupted !== null && node.interrupted !== undefined).length
 
   const parts = []
   if (human > 0) parts.push(`等你处理 ${human}`)
   if (blocked > 0) parts.push(`卡住 ${blocked}`)
   if (quota > 0) parts.push(`配额排队 ${quota}`)
   if (workers > 0) parts.push(`子agent排队 ${workers}`)
+  if (interrupted > 0) parts.push(`人打断 ${interrupted}`)
   if (running > 0) parts.push(`在跑 ${running}`)
   if (budget !== null) parts.push(`预算 ${Math.round(budget * 100)}%`)
   const line = parts.length === 0 ? '没有进行中的节点' : parts.join(' · ')
@@ -201,7 +207,7 @@ export function panel(state = {}, { now, stalled } = {}) {
     : items.some(item => YELLOW_REASONS.has(item.reason)) ? 'yellow' : 'gray'
 
   return {
-    head: { human, blocked, quota, running, budget, workers },
+    head: { human, blocked, quota, running, budget, workers, interrupted },
     line,
     tone,
     groups,
@@ -269,6 +275,7 @@ export function runsPanel(runs = []) {
         budget: typeof head.budget === 'number' ? head.budget : null,
         // Sub-agents of this run waiting for a host seat. Copied like every other count.
         workers: Number.isFinite(head.workers) ? head.workers : 0,
+        interrupted: Number.isFinite(head.interrupted) ? head.interrupted : 0,
         // Two names, one meaning each: `taskLine` is the task line id (P1: one run = one
         // line) and is null when the caller has no host to tell it; `panelLine` is that
         // run's panel sentence, which the text below reads. A single field for both made

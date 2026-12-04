@@ -192,6 +192,11 @@ export function apply(state, entry) {
           attention: entry.attention ?? null,
         }
         task.updatedAt = at
+        // "Someone stopped it" is not the same fact as "it gave up": keep it on the task
+        // so the panel, the view and an audit can tell them apart afterwards.
+        if (entry.evidence?.interruptedBy === 'human') {
+          task.interrupted = { by: 'human', at: entry.evidence.at ?? at ?? null }
+        }
         if (entry.reportKind === 'failed') task.error = entry.evidence ?? entry.reason ?? 'failed'
         // A worker's report is a fact about the worker, never about the node: the node
         // only moves on its own task's report. The slot is free once it has reported.
@@ -202,6 +207,9 @@ export function apply(state, entry) {
         const reportedNode = task.parentTaskId !== null && task.parentTaskId !== undefined ? undefined : state.nodes[task.nodeId]
         if (reportedNode !== undefined) {
           if (entry.selfReview !== undefined && entry.selfReview !== null) reportedNode.selfReview = entry.selfReview
+          if (entry.evidence?.interruptedBy === 'human') {
+            reportedNode.interrupted = { by: 'human', at: entry.evidence.at ?? at ?? null }
+          }
           if (entry.reportKind === 'blocked') reportedNode.blockedReason = entry.blockedReason ?? 'blocked_external'
           if (entry.reportKind === 'failed') reportedNode.blockedReason = 'failed'
           if (entry.reportKind === 'handback') reportedNode.blockedReason = 'upstream'

@@ -430,6 +430,7 @@ export function createEngineAdapter({
       // The stall is the adapter's observation, not a journal fact: the panel and the
       // view report it while it holds and drop it as soon as the node moves.
       blockedReason: stalled(node) ? 'stalled' : node.blockedReason,
+      interrupted: node.interrupted ?? null,
       attempt: node.attempt,
       taskId: node.taskId,
       group: stalled(node) ? 'stalled' : (node.blockedReason === null ? null : core.blockedGroupOf(node.blockedReason)),
@@ -497,18 +498,31 @@ export function createEngineAdapter({
       // it, and the overview must say so instead of reporting it as running.
       driven: active,
       panel: panel(state, { now: now(), stalled: stalledNodes }),
-      tasks: Object.values(state.tasks).map(task => ({
-        taskId: task.id,
-        nodeId: task.nodeId,
-        status: task.status,
-        generation: task.generation,
-        // A worker can wait for a host seat while its node keeps running; this is where
-        // that wait is visible without pretending the node is blocked.
-        blockedReason: task.blockedReason ?? null,
-        depth: task.depth ?? 1,
-        parentTaskId: task.parentTaskId ?? null,
-        rtTaskId: dispatched.get(task.id)?.rtTaskId ?? null,
-      })),
+      tasks: Object.values(state.tasks).map(task => {
+        const mapping = dispatched.get(task.id)
+        const sessionId = mapping?.sessionId ?? null
+        const lastHeard = sessionId === null ? undefined : heard.get(sessionId)
+        const lastSaid = sessionId === null ? undefined : saidOf(sessionId)
+        return {
+          taskId: task.id,
+          nodeId: task.nodeId,
+          status: task.status,
+          generation: task.generation,
+          // A worker can wait for a host seat while its node keeps running; this is where
+          // that wait is visible without pretending the node is blocked.
+          blockedReason: task.blockedReason ?? null,
+          depth: task.depth ?? 1,
+          parentTaskId: task.parentTaskId ?? null,
+          // Someone stopped this task, as opposed to the agent giving up on its own.
+          interrupted: task.interrupted ?? null,
+          rtTaskId: mapping?.rtTaskId ?? null,
+          // Where the seat runs and what it last said: one line, so the room panel can show
+          // "this seat is doing X right now" without anyone opening the Bot's own chat.
+          sessionId,
+          lastEventAt: lastHeard ?? null,
+          lastText: lastSaid === undefined ? null : lastSaid.text,
+        }
+      }),
     }
   }
 
@@ -1691,12 +1705,44 @@ export function createEngineAdapter({
 
   // The budget's meter: the host's session event stream. One listener for every session;
   // which of them the run is charged for is decided by `budgetSeats` (see `recordUsage`).
+  // The last thing each seat said, and when it was last heard from. One line of summary
+  // for the room panel — never the transcript, which would drown the room it is shown in.
+  const said = new Map()
+  const heard = new Map()
+  const saidOf = sessionId => {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    return said.get(sessionId)
+  }
+  function recordSaid(sessionId, event) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    heard.set(sessionId, now())
+    if (heard.size > BUDGET_MAX_SESSIONS) {
+      for (const key of heard.keys()) if (!budgetSeats.has(key) && key !== sessionId) { heard.delete(key); break }
+    }
+    if (event?.type !== 'assistant/message') return
+    const content = event?.data?.message?.content
+    const text = Array.isArray(content)
+      ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join(' ')
+      : ''
+    const oneLine = text.replace(/\s+/g, ' ').trim()
+    if (oneLine === '') return
+    said.set(sessionId, { text: oneLine.length > 240 ? `${oneLine.slice(0, 240)}…` : oneLine, at: now() })
+    if (said.size > BUDGET_MAX_SESSIONS) {
+      for (const key of said.keys()) if (!budgetSeats.has(key) && key !== sessionId) { said.delete(key); break }
+    }
+  }
+
   const unsubscribeUsage = typeof rt?.ctx?.on === 'function'
     ? rt.ctx.on('session/event', (session, event) => {
       try {
         recordUsage(session?.id, event)
       } catch (error) {
         log(`token usage meter failed on ${String(event?.type ?? 'an event')}: ${error?.message ?? error}`)
+      }
+      try {
+        recordSaid(session?.id, event)
+      } catch (error) {
+        log(`last-said caption failed on ${String(event?.type ?? 'an event')}: ${error?.message ?? error}`)
       }
     })
     : undefined
@@ -2309,6 +2355,7 @@ export function createEngineAdapter({
       await reconcileSlots()
       return { events: produced, view: sync() }
     }
+    if (action === 'interrupt') return interruptTask(String(input.taskId ?? ''), input)
     if (action === 'recheck') return recheckNode(String(input.nodeId ?? input.gateId ?? ''))
     if (action === 'harvest') return harvestNode(String(input.nodeId ?? input.gateId ?? ''))
     if (action === 'rework') return reworkNode(String(input.nodeId ?? input.gateId ?? ''), input.note)
@@ -2382,6 +2429,50 @@ export function createEngineAdapter({
   // and the pump never runs between them, so no `release`/`acquire` happens here. That is
   // deliberate — a released seat could be taken by another run in the gap, and the same
   // worker would then queue behind work that arrived later.
+  // Stop one task and let the run continue. The node is not failed: it is blocked because
+  // a person decided to stop this seat, which the panel shows under "waiting for you" and
+  // `retry`/`recheck` can pick up. The prohibition on inventing facts is why the reason,
+  // the evidence and the node's own `interrupted` mark all say a human did it — an agent
+  // that gave up and a person who stopped it must never look the same afterwards.
+  async function interruptTask(taskId, input = {}) {
+    const state = journal.state()
+    const task = state.tasks?.[taskId]
+    if (task === undefined) {
+      return { accepted: false, code: 'bot/not-found', message: `Unknown task "${taskId}".` }
+    }
+    const node = state.nodes?.[task.nodeId]
+    if (node === undefined) {
+      return { accepted: false, code: 'bot/not-found', message: `Task "${taskId}" belongs to unknown node "${task.nodeId}".` }
+    }
+    if (task.status !== 'queued' && task.status !== 'working') {
+      return { accepted: false, code: 'IllegalTransition', status: task.status, message: `Task "${taskId}" is ${task.status}; only a running task can be interrupted.` }
+    }
+    const isWorker = task.parentTaskId !== null && task.parentTaskId !== undefined
+    if (!isWorker && node.status !== 'active') {
+      return { accepted: false, code: 'IllegalTransition', status: node.status, message: `Node "${node.id}" is ${node.status}; its task is not the one running it.` }
+    }
+    const at = now()
+    const note = String(input.note ?? '').trim()
+    const reason = `interrupted by the user at ${new Date(at).toISOString()} (task ${taskId})${note === '' ? '' : `: ${note}`}`
+    const produced = commit((snapshot) => core.report(snapshot, {
+      nodeId: node.id,
+      taskId,
+      kind: 'blocked',
+      blockedReason: 'human_decision',
+      reason,
+      evidence: { interruptedBy: 'human', at, taskId, ...(note === '' ? {} : { note }) },
+      at,
+    }))
+    await runEffects(produced)
+    const mapping = dispatched.get(taskId)
+    if (mapping !== undefined) await stopHostTask(mapping, 'interrupted by the user')
+    await pump.pump()
+    // One notice, in the room: the run goes on, and this is where the seat stopped.
+    notifyUser(`任务 ${taskId} 已被你打断（节点 ${node.id}）：run 继续，可用 retry 或 recheck 接手。`)
+    log(`task ${taskId} of node ${node.id} interrupted by the user at ${new Date(at).toISOString()}`)
+    return { accepted: true, taskId, nodeId: node.id, events: produced, view: sync() }
+  }
+
   async function rebuildLostTask(taskId) {
     const state = journal.state()
     const task = state.tasks[taskId]
