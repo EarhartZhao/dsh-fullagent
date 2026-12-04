@@ -196,13 +196,24 @@ export function validateEngineStart(room, body = {}) {
   return validatePipelineDefinition(body.pipeline)
 }
 
+// An operator may cap the host below what the machine could do: a small box, or a
+// machine shared with other work. Anything that is not a positive number (unset, empty,
+// NaN, 0, negative) is not a cap at all and falls back to the machine's own ceiling, so a
+// typo can never turn the host into one that runs nothing.
+export const HOST_RUNNING_ENV = 'DSH_BOT_ENGINE_RUNNING'
+
+function positiveInteger(value) {
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
+}
+
 export function install(rt, options = {}) {
   rt.engines = new Map()
   // The host ceiling: an explicit option (tests, a host that knows its machine) wins,
-  // otherwise the core count. `limit` is read by the panel and kept on the gate.
-  const limit = Number.isFinite(options.globalRunning) && options.globalRunning > 0
-    ? Math.floor(options.globalRunning)
-    : defaultHostRunning()
+  // then the operator's environment setting, then the core count. `limit` is read by the
+  // panel and kept on the gate.
+  const limit = positiveInteger(options.globalRunning)
+    ?? positiveInteger(Number(process.env[HOST_RUNNING_ENV]))
+    ?? defaultHostRunning()
   const lineLimit = Number.isFinite(options.maxLines) && options.maxLines > 0
     ? Math.floor(options.maxLines)
     : defaultMaxLines
