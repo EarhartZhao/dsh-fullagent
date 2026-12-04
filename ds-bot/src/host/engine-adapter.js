@@ -1056,6 +1056,34 @@ export function createEngineAdapter({
     return journal.commit(build)
   }
 
+  // A run has no separate closing step: once every node passed and nothing is in flight,
+  // the pump completes it. Completion is one-way — `core.complete` only accepts a running
+  // run, so a run that ended stays ended; a later rework of one of its nodes starts from a
+  // run that already has an end, and the adapter never sets it back to running.
+  async function finishDue() {
+    const state = journal.state()
+    if (state.status !== 'running') return false
+    const order = state.nodeOrder ?? []
+    if (order.length === 0) return false
+    if (order.some(id => state.nodes[id]?.status !== 'passed')) return false
+    // A question waiting for a person is work, even when every node's files passed.
+    if (Object.values(state.attention ?? {}).some(item => item.answered === null)) return false
+    // A task still queued or working means a report may yet change the outcome.
+    if (Object.values(state.tasks ?? {}).some(task => task.status === 'queued' || task.status === 'working')) return false
+    const attempts = order.reduce((sum, id) => sum + (state.nodes[id]?.attempt ?? 0), 0)
+    const tasks = Object.keys(state.tasks ?? {}).length
+    const elapsed = Number.isFinite(state.startedAt) ? Math.max(0, now() - state.startedAt) : null
+    const spent = elapsed === null ? '' : (elapsed < 60_000 ? '，用时不到 1 分钟' : `，用时 ${formatWait(elapsed)}`)
+    const summary = `${order.length} 个节点全部通过${spent}，共 ${attempts} 次尝试、${tasks} 个任务。`
+    const produced = commit((snapshot) => core.complete(snapshot, { summary, at: now() }))
+    if (produced.length === 0) return false
+    await runEffects(produced)
+    log(`run ${state.runId} completed: ${summary}`)
+    // A plain report, not a decision: the run is over, nobody has to answer.
+    notifyUser(`Run ${state.runId} 已收尾：${summary}`)
+    return true
+  }
+
   // One pass: verify signed bindings, activate everything that is ready, then run the
   // effects the new events produce. Returns true when something changed, so the pump
   // runs another pass.
@@ -1095,6 +1123,7 @@ export function createEngineAdapter({
     }
     gateTimeoutsDue()
     noticeGateChanges()
+    if (await finishDue()) progress = true
     return progress
   }
 
