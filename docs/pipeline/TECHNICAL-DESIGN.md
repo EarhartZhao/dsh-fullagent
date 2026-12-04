@@ -212,10 +212,13 @@ depth 3: N = R × (1 + T + T·W)
 | `gate.rejected` | gate service | 驳回 + target + reason.code |
 | `gate.reopened` | gate service | hash 失配；**撤销签字也走此 kind**（`reason: 'revoked'`，payload 带 `by`/`note`/`at`），不新增事件 |
 | `peer.message` | engine | 横向对话 |
+| `peer.rejected` | engine | 横向对话被拒（pair / root / hop / task 超预算、环、路径非法、目标无席位），带 `reason`；同时升级给双方角色 Agent |
 | `peer.closed` | engine | 对话结束（预算/达成） |
 | `quota.blocked` / `quota.released` | engine | 排队 |
 | `attention.raised` | task | 结构化提问 |
 | `attention.answered` | conductor | 人已答复 |
+
+`peer.rejected` 从 **M4 起才真正落盘**：此前 `dialog.js` 已经在发这个事件，但 `events.js` 的枚举里缺常量，落盘的 `kind` 是 `undefined`（碰巧还能命中折叠）。补常量是修 bug，不是新增事件。
 
 ### 5.2 单写者
 
@@ -527,7 +530,16 @@ Task Agent 之间必须经引擎中转（限流、审计、防死循环）。
 | 单次跨跳（hop） | 8 | 同上 |
 | 每 Task 每日对话总数 | 60 | 同上 |
 
-以上是 `dialog.js` 里 `peer()` 的**已实现默认值**（pair 20 / root 6 / hop 8 / task 60）。M4 起补上入口：task 会话拿到 `peer_send` 工具，**投递由引擎中转**（不直连对方会话），落一条 `peer.message` 事件；超限返回 `PEER_REJECTED` 并升级给双方角色 Agent，不是静默丢弃。
+以上是 `dialog.js` 里 `peer()` 的**已实现默认值**（pair 20 / root 6 / hop 8 / task 60）。
+
+M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker / manager）：
+
+- **参数** `{ to, text, path, kind? }`：`to` 是目标引擎 task id；`path` 是因果链（最旧在前，最后一个是自己）；`kind` 可选——`path` 只有 1 个 id 默认 `request`，否则 `reply`。
+- **投递**由**引擎中转**，不直连对方会话：接受时落一条 `peer.message`（审计），再投一次到目标席位；投递失败只记日志、不回滚事件（消息已入账）。
+- **拒绝码**：`pair-limit` / `root-limit` / `hop-limit` / `task-limit` / `cycle` / `path-invalid` / `unknown-task` / `no-session`。返回 `{ ok:false, code, error:'PEER_REJECTED', reason, message }`，**不投递**，并落一条 `peer.rejected`。
+- **防环在工具入口判**：`path` 里重复出现同一个 task id → `cycle`。`core.peer()` 本身仍允许链来回走（契约用例依赖它），不要在 core 里加严。
+- **升级**：`state.escalations` **每条链一条**，同时含发起方 `owner` 与目标方 `toOwner`；房间再发**一条**非阻塞通知（按"新升级出现"判，只发一次）。
+- 目标 task 存在但本进程没有它的席位 → `no-session` 拒绝并升级，不许静默丢。
 
 ### 9.3 升级
 
