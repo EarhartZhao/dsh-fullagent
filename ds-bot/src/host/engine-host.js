@@ -308,8 +308,8 @@ export function install(rt, options = {}) {
       }
       if (model === undefined || model === null) continue
       // A run is one task line; a journal from before P1 reads as its own line.
-      const line = model.line ?? model.runId ?? null
-      const place = line === null ? { held: false, queued: false, position: null } : rt.engineGate.lineOf(line)
+      const taskLine = model.taskLine ?? model.runId ?? null
+      const place = taskLine === null ? { held: false, queued: false, position: null } : rt.engineGate.lineOf(taskLine)
       runs.push({
         roomId,
         runId: model.runId ?? null,
@@ -324,7 +324,7 @@ export function install(rt, options = {}) {
         // never be presented as if it were. `queued` comes from the line queue itself, not
         // from `driven` being false: a line this process has not dispatched anything for
         // looks identical to that flag, so the two facts are kept apart.
-        line,
+        taskLine,
         ownerBot: model.ownerBot ?? null,
         queued: place.queued === true,
         queuePosition: place.queued === true ? place.position : null,

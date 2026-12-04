@@ -225,11 +225,11 @@ function compareRuns(a, b) {
 }
 
 // `runs` is one entry per live run: { roomId, runId, pipeline, status, nodes?, driven?,
-// open?, line?, ownerBot?, queued?, queuePosition?, panel } where `panel` is what
+// open?, taskLine?, ownerBot?, queued?, queuePosition?, panel } where `panel` is what
 // `panel(state, { now })` returned, `driven` says this process drives the run, `open`
-// counts its unanswered questions, `line`/`ownerBot` name the task line and the main agent
-// that built it (P1), and `queued`/`queuePosition` say the line is waiting for a host line
-// slot and where it stands. `nodes` is the
+// counts its unanswered questions, `taskLine`/`ownerBot` name the task line and the main
+// agent that built it (P1), and `queued`/`queuePosition` say the line is waiting for a host
+// line slot and where it stands. `nodes` is the
 // run's node count (the adapter's view has it; `panel()` only counts blocked nodes), so it
 // is taken from the entry and falls back to a panel that carries `progress.total` itself.
 // Every count is copied from that run, never summed across runs.
@@ -260,12 +260,11 @@ export function runsPanel(runs = []) {
         open: Number.isFinite(entry.open) ? entry.open : (head.human ?? 0),
         driven: entry.driven === true,
         budget: typeof head.budget === 'number' ? head.budget : null,
-        // `line` is the task line id when the host knows one (P1: one run = one line).
-        // A caller that has only the panel gets the panel's own line, which is what this
-        // field held before P1; `panelLine` always carries it, and the text below reads it.
-        line: typeof entry.line === 'string' && entry.line !== ''
-          ? entry.line
-          : (typeof single.line === 'string' ? single.line : ''),
+        // Two names, one meaning each: `taskLine` is the task line id (P1: one run = one
+        // line) and is null when the caller has no host to tell it; `panelLine` is that
+        // run's panel sentence, which the text below reads. A single field for both made
+        // every reader guess which one it got.
+        taskLine: typeof entry.taskLine === 'string' && entry.taskLine !== '' ? entry.taskLine : null,
         panelLine: typeof single.line === 'string' ? single.line : '',
         ownerBot: entry.ownerBot ?? null,
         // A line waiting for a host line slot, and its place in that queue. Its nodes are

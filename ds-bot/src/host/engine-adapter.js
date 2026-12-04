@@ -452,7 +452,7 @@ export function createEngineAdapter({
       runId: state.runId,
       // A run is one task line, built by one main agent. An old journal reads as its own
       // line with no owner, which is what the overview then shows.
-      line: state.line ?? state.runId ?? null,
+      taskLine: state.line ?? state.runId ?? null,
       ownerBot: state.ownerBot ?? null,
       pipeline: state.pipeline?.pipeline ?? null,
       policyVersion: state.policyVersion,
@@ -1144,6 +1144,20 @@ export function createEngineAdapter({
     return gate.releaseLine(lineOf()) > 0
   }
 
+  // Does this line need its slot right now? This process driving it counts, so a line whose
+  // first nodes are gates keeps its place while a person reads the card. A work node that
+  // wants a seat counts too, so a line rebuilt after a restart with work in flight keeps
+  // its own. A run parked at a gate that nothing here drives wants neither, and gives the
+  // slot back instead of holding one of the host's lines for ever.
+  function lineHeld(state) {
+    if (active) return true
+    for (const node of Object.values(state.nodes ?? {})) {
+      if (node.kind === 'gate') continue
+      if (slotWanted(state, node)) return true
+    }
+    return false
+  }
+
   // Does this node occupy a host slot right now? An active node whose task died no
   // longer does: its seat is gone and its next attempt asks again.
   function nodeHoldsSlot(state, node) {
@@ -1418,20 +1432,31 @@ export function createEngineAdapter({
     // at once; a line that is still waiting gets no seat for its nodes, so it holds no
     // model session and its nodes stay pending with reason `line-limit`. That is a wait,
     // not a refusal: the run stays `running` and its own journal is unchanged otherwise.
-    const lineVerdict = acquireLineSlot(state)
-    if (lineVerdict !== undefined && lineVerdict.ok === false) {
-      for (const nodeId of core.ready(state, { includeQuota: true })) {
-        const node = state.nodes[nodeId]
-        if (node === undefined || node.blockedReason === 'quota') continue
-        const blocked = commit((snapshot) => core.gateBlocked(snapshot, {
-          nodeId, reason: 'line-limit', running: lineVerdict.running, limit: lineVerdict.limit, at: now(),
-        }))
-        if (blocked.length > 0) {
-          await runEffects(blocked)
-          progress = true
+    //
+    // A line holds that slot only while it has something to run: this process drives it,
+    // or one of its work nodes wants a seat. Without that, a run parked at a gate after a
+    // restart — nothing here drives it, no node of it may start — would keep one of the
+    // host's three lines for ever, and every new line would queue behind it. It asks again
+    // the moment a signature gives it work, and `since` is still its start, so it keeps its
+    // place in the queue.
+    if (!lineHeld(state)) {
+      if (releaseLineSlot()) progress = true
+    } else {
+      const lineVerdict = acquireLineSlot(state)
+      if (lineVerdict !== undefined && lineVerdict.ok === false) {
+        for (const nodeId of core.ready(state, { includeQuota: true })) {
+          const node = state.nodes[nodeId]
+          if (node === undefined || node.blockedReason === 'quota') continue
+          const blocked = commit((snapshot) => core.gateBlocked(snapshot, {
+            nodeId, reason: 'line-limit', running: lineVerdict.running, limit: lineVerdict.limit, at: now(),
+          }))
+          if (blocked.length > 0) {
+            await runEffects(blocked)
+            progress = true
+          }
         }
+        return progress
       }
-      return progress
     }
     let guard = 0
     while (guard++ < MAX_ACTIVATE_PER_STEP) {
