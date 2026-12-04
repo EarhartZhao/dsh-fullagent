@@ -502,12 +502,16 @@ function tagEvents(events, id) {
 
 const openAttentionOn = (state, nodeId) => Object.values(state.attention).some(item => item.nodeId === nodeId && item.answered === null)
 
-export function ready(state) {
+// `includeQuota` is for the host gate: a node queued by the shared counter must be
+// retried on every pump pass, because the release that frees its slot happens in another
+// run. A run-local quota wait keeps the old behaviour and is retried by a release.
+export function ready(state, { includeQuota = false } = {}) {
   if (state.status !== 'running') return []
   const out = []
   for (const id of state.nodeOrder) {
     const node = state.nodes[id]
-    if (node === undefined || !NODE_OPEN.has(node.status) || node.blockedReason === 'quota') continue
+    if (node === undefined || !NODE_OPEN.has(node.status)) continue
+    if (!includeQuota && node.blockedReason === 'quota') continue
     if (openAttentionOn(state, id)) continue
     if (node.needs.every(need => state.nodes[need]?.status === 'passed')) out.push(id)
   }
@@ -552,6 +556,41 @@ export function activate(state, nodeId) {
     }))
   }
   return result(events, { accepted: true, nodeId, ...(node.kind === 'gate' ? {} : { taskId }) })
+}
+
+// The host-wide gate is the one counter every run shares; a refusal queues the node the
+// same way the run's own quota does, so the pump retries it and the panel groups it under
+// quota. A node already queued there does not add a second event.
+export function gateBlocked(state, input = {}) {
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  const reason = String(input.reason ?? 'host-limit')
+  if (node.blockedReason === 'quota') return result([], { accepted: false, blocked: true, reason })
+  return result([nextEvent(state)(EVENT.QUOTA_BLOCKED, {
+    nodeId, reason, running: input.running ?? null, limit: input.limit ?? null, at: now(input),
+  })], { accepted: false, blocked: true, reason })
+}
+
+// The run's token budget ran out: pause it and ask a person in one step. Both are events
+// because the engine is the only writer; the question is what puts the run in front of a
+// person instead of leaving it silently stopped.
+export function budgetStop(state, input = {}) {
+  if (state.status !== 'running') return result([], { accepted: false, reason: 'not-running' })
+  const nodeId = String(input.nodeId ?? '')
+  const node = state.nodes[nodeId]
+  if (node === undefined) fail('IllegalTransition', `Unknown node "${nodeId}".`, { nodeId })
+  const attentionId = String(input.attentionId ?? `budget:${state.seq + 1}`)
+  const options = Array.isArray(input.options) && input.options.length > 0 ? input.options : ['raise the budget', 'stop the run']
+  const make = nextEvent(state)
+  return result([
+    make(EVENT.RUN_PAUSED, { at: now(input) }),
+    make(EVENT.ATTENTION_RAISED, {
+      attentionId, taskId: null, nodeId,
+      question: String(input.question ?? 'The token budget is used up.'),
+      options, reason: 'budget', at: now(input),
+    }),
+  ], { accepted: true, attentionId, nodeId })
 }
 
 // Re-run the machine gates over a blocked node's existing artifacts, with no new agent

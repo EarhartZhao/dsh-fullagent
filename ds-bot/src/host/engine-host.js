@@ -1,11 +1,126 @@
 // Engine lifetime on the host: one adapter per room, rebuilt from disk after a
 // restart, disposed when the room goes away. The adapter owns the Run; this module
 // only keeps the registry and the default run directory.
+import { existsSync } from 'node:fs'
+import { cpus } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createEngineAdapter, validatePipelineDefinition } from './engine-adapter.js'
 
 const safe = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_')
+
+// The host's own ceiling on how many engine nodes run at once. DSH schedules no session
+// per run, so without one host-wide number two rooms run eight each (sixteen at once)
+// while each believes it is inside its own limit. Follows the machine, clamped to a
+// range a laptop and a server can both live with.
+export const defaultHostRunning = (count = cpus().length) => Math.min(16, Math.max(4, count))
+
+// The one counter every run shares. A held slot is keyed by run and node; a refused
+// request stays in `waiting` with the moment it first asked, so a freed slot serves the
+// earliest request across all runs instead of the pump that happened to run first.
+export function createEngineGate({ limit = defaultHostRunning(), wake } = {}) {
+  if (!(limit > 0)) throw new Error('createEngineGate needs a positive limit')
+  const held = new Map()
+  const waiting = new Map()
+  const keyOf = (runId, nodeId) => `${runId}\u0000${nodeId}`
+  let seq = 0
+  const wakeAll = () => {
+    if (typeof wake !== 'function') return
+    try {
+      wake()
+    } catch {
+      // a wake is best effort; the next event or timer pumps again
+    }
+  }
+  const headOf = () => {
+    let head
+    for (const [key, record] of waiting) {
+      if (head === undefined || record.since < head.record.since || (record.since === head.record.since && record.seq < head.record.seq)) {
+        head = { key, record }
+      }
+    }
+    return head
+  }
+  const aheadOf = record => {
+    let ahead = 0
+    for (const other of waiting.values()) {
+      if (other.seq === record.seq) continue
+      if (other.since < record.since || (other.since === record.since && other.seq < record.seq)) ahead += 1
+    }
+    return ahead
+  }
+  return {
+    limit,
+    running: () => held.size,
+    holds: (runId, nodeId) => held.has(keyOf(runId, nodeId)),
+    queued: (runId, nodeId) => waiting.has(keyOf(runId, nodeId)),
+    held: () => [...held.values()].map(record => ({ runId: record.runId, nodeId: record.nodeId })),
+    waiting: () => [...waiting.values()]
+      .map(record => ({ runId: record.runId, nodeId: record.nodeId, since: record.since, seq: record.seq }))
+      .sort((a, b) => a.since - b.since || a.seq - b.seq),
+    // A slot for this node, in FIFO order across runs. `since` is when the node first
+    // asked (the adapter passes its quota-blocked moment); it never moves.
+    acquire(runId, nodeId, since) {
+      const key = keyOf(runId, nodeId)
+      if (held.has(key)) return { ok: true, running: held.size, limit }
+      let record = waiting.get(key)
+      if (record === undefined) {
+        record = { runId, nodeId, since: Number.isFinite(since) ? since : Date.now(), seq: ++seq }
+        waiting.set(key, record)
+      }
+      if (held.size >= limit) {
+        const head = headOf()
+        return { ok: false, running: held.size, limit, ahead: aheadOf(record), head: head?.record.nodeId ?? null }
+      }
+      const head = headOf()
+      if (head !== undefined && head.key !== key) {
+        return { ok: false, running: held.size, limit, ahead: aheadOf(record), head: head.record.nodeId }
+      }
+      waiting.delete(key)
+      held.set(key, record)
+      return { ok: true, running: held.size, limit }
+    },
+    release(runId, nodeId) {
+      const key = keyOf(runId, nodeId)
+      waiting.delete(key)
+      if (!held.delete(key)) return false
+      wakeAll()
+      return true
+    },
+    // Drops a request whose node can no longer start; it must not keep the FIFO head.
+    forget(runId, nodeId) {
+      const key = keyOf(runId, nodeId)
+      const dropped = waiting.delete(key)
+      held.delete(key)
+      return dropped
+    },
+    // A node already running when the count is rebuilt takes its slot back without
+    // waiting its turn: the journal, not this process, says it is running.
+    adopt(runId, nodeId) {
+      const key = keyOf(runId, nodeId)
+      waiting.delete(key)
+      held.set(key, { runId, nodeId })
+      return true
+    },
+    releaseRun(runId) {
+      let released = 0
+      const granted = []
+      for (const [key, record] of held) if (record?.runId === runId) granted.push(key)
+      for (const key of granted) {
+        held.delete(key)
+        released += 1
+      }
+      const queued = []
+      for (const [key, record] of waiting) if (record?.runId === runId) queued.push(key)
+      for (const key of queued) {
+        waiting.delete(key)
+        released += 1
+      }
+      if (released > 0) wakeAll()
+      return released
+    },
+  }
+}
 
 // The checkout this plugin lives in. A DoD command runs from here, so a run
 // definition coming from outside may only point inside it.
@@ -43,8 +158,27 @@ export function validateEngineStart(room, body = {}) {
   return validatePipelineDefinition(body.pipeline)
 }
 
-export function install(rt) {
+export function install(rt, options = {}) {
   rt.engines = new Map()
+  // The host ceiling: an explicit option (tests, a host that knows its machine) wins,
+  // otherwise the core count. `limit` is read by the panel and kept on the gate.
+  const limit = Number.isFinite(options.globalRunning) && options.globalRunning > 0
+    ? Math.floor(options.globalRunning)
+    : defaultHostRunning()
+  // A release wakes every adapter: the slot freed in one run may belong to a node queued
+  // in another, and nothing else would tell that run to ask again.
+  rt.engineGate = createEngineGate({
+    limit,
+    wake: () => {
+      for (const adapter of rt.engines.values()) {
+        try {
+          void adapter.pump?.()?.catch?.(() => {})
+        } catch {
+          // a disposed adapter's pump resolves; nothing to do here
+        }
+      }
+    },
+  })
 
   // The run lives inside the room's own folder so every task it dispatches passes
   // startTask's "stay inside the group folder" check, and the DoD scripts that walk
@@ -62,7 +196,7 @@ export function install(rt) {
     if (refusal !== undefined) throw Object.assign(new Error(refusal), { code: 'bot/refused' })
     const known = rt.engines.get(roomId)
     if (known !== undefined) return known
-    return createEngineAdapter({
+    const adapter = createEngineAdapter({
       rt,
       room,
       pipeline: options.pipeline,
@@ -78,6 +212,13 @@ export function install(rt) {
       ...(options.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: options.stallTimeoutMs }),
       ...(options.stallScanMs === undefined ? {} : { stallScanMs: options.stallScanMs }),
     })
+    // The counter is memory, the journals are not: a node recorded as running in a run
+    // that this process opens takes its slot back before anything new is admitted.
+    for (const node of Object.values(adapter.journal.state()?.nodes ?? {})) {
+      if (node.kind === 'gate' || node.status !== 'active') continue
+      rt.engineGate.adopt(roomId, node.id)
+    }
+    return adapter
   }
 
   // Named apart from `rt.engineOf`, which DS Bot's local-agents module owns for
@@ -98,13 +239,19 @@ export function install(rt) {
     return undefined
   }
 
-  // After a restart: a room whose materialized view exists gets its adapter back and
-  // a pump, so a task that finished while the host was down is not lost.
+  // After a restart: a room with a run gets its adapter back and a pump, so a task that
+  // finished while the host was down is not lost. The saved view says "there is a run
+  // here"; the run directory is the durable record, so a room whose view was not saved
+  // still recovers instead of losing the run.
   async function recoverEngines() {
     for (const room of Object.values(rt.state?.rooms ?? {})) {
       // A run without a group folder cannot dispatch anything; skip it instead of
       // re-arming an adapter that can only fail.
-      if (room?.engine === undefined || room?.workDir === undefined) continue
+      if (room?.workDir === undefined) continue
+      if (room?.engine === undefined) {
+        const dir = runDirOf(room)
+        if (!existsSync(join(dir, 'run.json')) && !existsSync(join(dir, 'events.jsonl'))) continue
+      }
       try {
         await openEngine(room.id).recover()
       } catch (error) {
