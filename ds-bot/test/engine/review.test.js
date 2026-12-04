@@ -81,3 +81,29 @@ test('[R-P4] 清单里混进一个错的 id：checkReview 仍然判 extra/missin
   assert.match(details, /F-01/, '要多报出多出来的项')
   assert.match(details, /边界与异常/, '也要报出缺的项')
 })
+
+// P3：sampled 与 checklist 一样是 section，谁先谁后都行，遇到下一个顶级键即停。
+// 解析器只负责把文件读成结构；「够不够、id 对不对」由引擎判（见 self-review.test.js）。
+const sampledSection = (ids = CHECKLIST) =>
+  `sampled:\n${ids.map((id, index) => `  - id: ${id}\n    artifact: prd.md\n    evidence: "prd.md:${20 + index}"`).join('\n')}`
+
+test('[R-P5] sampled 在 checklist 之前：两段都读到，findings 不算抽样', () => {
+  const text = `# Review\n${sampledSection()}\n${reviewFile('last')}`
+  const parsed = parseReviewYaml(text)
+  assert.deepEqual(parsed.checklist.map(entry => entry.id), CHECKLIST)
+  assert.equal(parsed.sampled?.length, 3, 'sampled 段要被解析出来')
+  assert.deepEqual(parsed.sampled[0], { id: '不可测条目', artifact: 'prd.md', evidence: 'prd.md:20' })
+})
+
+test('[R-P6] sampled 在 checklist 之后、findings 之前：遇到下一个顶级键就停', () => {
+  const text = `# Review\nchecklist:\n${CHECKLIST.map(id => item(id)).join('\n')}\n${sampledSection()}\nfindings:\n  - id: F-01\n    severity: minor\n`
+  const parsed = parseReviewYaml(text)
+  assert.deepEqual(parsed.checklist.map(entry => entry.id), CHECKLIST)
+  assert.equal(parsed.sampled?.length, 3, 'findings 的 - id: 不许混进 sampled')
+  assert.ok(!parsed.sampled.some(entry => String(entry.id).startsWith('F-')))
+})
+
+test('[R-P7] 没有 sampled 段：解析结果里没有抽样（缺省不要求）', () => {
+  const parsed = parseReviewYaml(reviewFile('last'))
+  assert.equal((parsed.sampled ?? []).length, 0, '独立审的旧文件一字不改也要能读')
+})
