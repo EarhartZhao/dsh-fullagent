@@ -15,6 +15,7 @@ import { plainToolSchema } from './tool-schema.js'
 import { viewCardText } from './parts.js'
 import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
 import { install as installBuiltinPacks } from './builtin-packs.js'
+import { answerOverview, MAIN_ONLY as OVERVIEW_MAIN_ONLY, OVERVIEW_TOOL } from './engine-overview.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
@@ -1456,6 +1457,9 @@ export function install(rt) {
     if (exec.name === 'peer_send' && engineTask === undefined) {
       return 'peer_send only works inside a task the engine started: tasks of a run talk to each other through the engine.'
     }
+    if (exec.name === 'engine_overview' && engineTask !== undefined) {
+      return 'An engine task cannot read the host-wide run overview; report to the Bot that dispatched it.'
+    }
     if (engineTask !== undefined) {
       if (ENGINE_TASK_DENIED.has(exec.name) || exec.name.startsWith('task_') || exec.name.startsWith('schedule_')) {
         return `An engine task cannot use ${exec.name}. The engine dispatches its own tasks; there is no user, browser or schedule here.`
@@ -1603,6 +1607,21 @@ export function install(rt) {
     // block() appends to the same log, so it waits until every listener has seen this change.
     setTimeout(() => void blockGoal(id), 0)
   })
+
+  // The host-wide overview of every engine run. The engine host owns the view; this is
+  // the door the user's Main Bot can reach it through. `answerOverview` decides the
+  // content and the Main-Bot rule, so the same assertions cover both.
+  rt.teamTools.push(defineTool({
+    name: OVERVIEW_TOOL,
+    description: 'Main Bot only. Every engine run on this host in one call: one line per run (its group, its status and its own panel line), plus the same rows as data. Read-only — it never changes, starts or stops a run. Use it when the user asks how the runs are doing across the whole team.',
+    parameters: {},
+    output,
+    async execute(_args, exec) {
+      await rt.load()
+      if (!rt.isMain(rt.selfOf(exec.agent?.id))) return OVERVIEW_MAIN_ONLY
+      return answerOverview(rt, exec)
+    },
+  }))
 
   rt.teamTools.push(defineTool({
     name: 'list_capabilities',
