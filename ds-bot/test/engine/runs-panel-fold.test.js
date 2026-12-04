@@ -85,3 +85,32 @@ test('[F7] 空宿主：一句「没有进行中的 run」', () => {
   assert.equal(view.text, '没有进行中的 run')
   assert.deepEqual(view.rows, [])
 })
+
+test('[F8] 行里看不出待答复时补「待答复 N」', () => {
+  const paused = run({
+    roomId: 'room-paused',
+    status: 'paused',
+    open: 1,
+    panel: { head: { running: 0, blocked: 0, human: 0, budget: 1 }, line: '预算 100%', tone: 'red' },
+  })
+  const view = runsPanel([paused])
+  assert.deepEqual(linesOf(view), ['room-paused：已暂停 · 预算 100% · 待答复 1'])
+})
+
+test('[F9] 行里已经有「等你处理 N」时不再重复', () => {
+  const paused = run({
+    roomId: 'room-paused',
+    status: 'paused',
+    open: 1,
+    panel: { head: { running: 0, blocked: 0, human: 1, budget: null }, line: '等你处理 1', tone: 'red' },
+  })
+  const view = runsPanel([paused])
+  assert.deepEqual(linesOf(view), ['room-paused：已暂停 · 等你处理 1'])
+  assert.doesNotMatch(view.text, /待答复/)
+})
+
+test('[F10] open 为 0 时不出现「待答复」', () => {
+  const view = runsPanel([run({ roomId: 'room-live', open: 0, panel: { head: { running: 1, blocked: 0, human: 0, budget: null }, line: '在跑 1', tone: 'blue' } })])
+  assert.deepEqual(linesOf(view), ['room-live：进行中 · 在跑 1'])
+  assert.doesNotMatch(view.text, /待答复/)
+})
