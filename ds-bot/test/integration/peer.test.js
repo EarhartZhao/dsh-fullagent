@@ -56,6 +56,24 @@ test('[P1] 正常一条：落 peer.message、目标会话恰好收到一次、�
   adapter.dispose()
 })
 
+// A task seat answers and reports in one turn, so a message queued for its "next turn"
+// is dropped when that turn ends (measured on a real run: the inbox splice removed it and
+// the turn never saw it). The relay must cut into the running turn.
+test('[P6] 投递方式：目标回合在跑时 steer，空闲时才 follow-up', async (t) => {
+  const { host, adapter, taskOf, sessionOf } = await started(t)
+  const a = taskOf('A')
+  const b = taskOf('B')
+
+  host.rt.live = { get: id => (id === sessionOf('B') ? { turn: 1 } : undefined) }
+  await send(adapter, a, { to: b, text: '在跑时', path: [a] })
+  assert.equal(host.delivered.at(-1).steer, true, '目标正在回合里，必须 steer 进这个回合')
+
+  host.rt.live = { get: () => undefined }
+  await send(adapter, a, { to: b, text: '空闲时', path: [a] })
+  assert.equal(host.delivered.at(-1).steer, false, '空闲席位按下一回合的消息投递')
+  adapter.dispose()
+})
+
 test('[P2] 超 pair 预算：PEER_REJECTED(pair-limit)、不投递、升级点名双方角色', async (t) => {
   const { host, adapter, taskOf } = await started(t, { pairLimit: 2 })
   const a = taskOf('A')
