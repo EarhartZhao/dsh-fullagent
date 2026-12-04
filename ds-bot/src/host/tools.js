@@ -1158,6 +1158,11 @@ export function install(rt) {
 
   // Warn once, but also retry independently of the next step.
   const registerless = new WeakSet()
+  // A seat the engine dispatched is a sub-agent: its context is the brief and the files
+  // its node may read, so the memory tools of the Bot it was built from stay behind. Not
+  // registered at all, rather than registered and refused: a tool a model can see but can
+  // never use only teaches it to keep trying.
+  const SEAT_HIDDEN_TOOLS = new Set(['bot_remember', 'bot_forget', 'bot_recall'])
   const shareBotTools = (agent) => {
     if (agent === undefined) return
     const id = agent.session?.id
@@ -1168,6 +1173,9 @@ export function install(rt) {
     // The local-agent tools (the CLI permission bridge) join the scope only of
     // a Bot whose route is a local agent; they are not in rt.teamTools. A Bot
     // can move onto or off a local route after its Agent exists.
+    // Marked at creation (see `openTaskPart`); the engine map is the fallback, since the
+    // first turn of a seat can start before the dispatch is recorded.
+    const seat = rt.taskOwners?.get(id)?.memoryless === true || rt.pipelineTaskOf?.(id) !== undefined
     const self = owns ? rt.botOf(rt.selfOf(id)) : undefined
     const localBot = rt.isLocalAgentRef?.(self?.model ?? self?.appliedModel) === true
     // A Session that left the team, a scope of the wrong kind, a fresh Agent
@@ -1183,6 +1191,22 @@ export function install(rt) {
       scoped.set(id, held)
       agent.ctx?.effect?.(() => () => { if (scoped.get(id) === held) unscope(id) })
     }
+    // A seat can be scoped before its dispatch is recorded (the host creates the Agent
+    // first), so the first pass may have registered the memory tools already. Once it is
+    // known to be a seat, take them back out: the model must not even see them.
+    if (seat) {
+      for (const name of SEAT_HIDDEN_TOOLS) {
+        if (held.added?.has(name) !== true) continue
+        try {
+          held.toolLifts?.get(name)?.()
+        } catch {
+          // a scope already gone has nothing to take back
+        }
+        held.toolLifts?.delete(name)
+        held.added.delete(name)
+        held.unlisted.delete(name)
+      }
+    }
     // A live Agent can be scoped while the modules that add tools are still installing:
     // loading the plugin again walks the live Agents from the load the memory module
     // starts, and the tools added after it (memory, secrets, connectors) would never
@@ -1190,6 +1214,7 @@ export function install(rt) {
     if (held?.tools === true) {
       for (const def of [...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])]) {
         if (relayOnly && def.name !== 'group_relay') continue
+        if (seat && SEAT_HIDDEN_TOOLS.has(def.name)) continue
         if (held.added?.has(def.name) === true) continue
         try {
           const dispose = agent.ctx.tools.register(def)
@@ -1211,7 +1236,7 @@ export function install(rt) {
           rt.warn('ds-bot: team tool %s not added to %s: %s', def.name, id, error)
         }
       }
-      if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && !held.added?.has(def.name))) {
+      if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && !(seat && SEAT_HIDDEN_TOOLS.has(def.name)) && !held.added?.has(def.name))) {
         retryBotTools(agent, held)
       } else {
         clearTimeout(held.retryTimer)
@@ -1232,6 +1257,7 @@ export function install(rt) {
     const registered = []
     for (const def of [...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])]) {
       if (relayOnly && def.name !== 'group_relay') continue
+      if (seat && SEAT_HIDDEN_TOOLS.has(def.name)) continue
       try {
         const dispose = agent.ctx.tools.register(def)
         if (typeof dispose === 'function') {

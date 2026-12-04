@@ -353,7 +353,9 @@ export function install(rt) {
   }
 
   // Starts a background task for a Bot from either its foreground own chat or a group member Session.
-  async function startTask(fromSessionId, { title, brief, workdir }, exec) {
+  // `memoryless` marks the tasks the engine dispatches: a sub-agent gets the brief and
+  // its own folder, never the memory of the Bot it was built from.
+  async function startTask(fromSessionId, { title, brief, workdir, memoryless }, exec) {
     if (rt.taskOwners?.has(fromSessionId)) {
       throw Object.assign(new Error('Background tasks cannot start nested background tasks. Finish this task and report back to your chat instead.'), { code: 'bot/invalid' })
     }
@@ -430,6 +432,7 @@ export function install(rt) {
       startedAt: now,
       updatedAt: now,
       ...(room !== undefined ? { roomId: room.id } : {}),
+      ...(memoryless === true ? { memoryless: true } : {}),
       ...(taskWorkId !== undefined ? { workId: taskWorkId, parentWorkId: parentWork } : {}),
       ...(imOrigin !== undefined ? { imOrigin } : {}),
     }

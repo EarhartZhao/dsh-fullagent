@@ -889,8 +889,18 @@ export function install(rt) {
     }
   }
 
+  // A seat the engine dispatched is a sub-agent built by a role agent: it gets the brief
+  // and the files its node may read, never the memory of the Bot that built it. That is
+  // the other half of "no inherited context" — the conversation was already not inherited.
+  // The seat is marked at creation (see `openTaskPart`); the dispatch map is only a
+  // fallback for a host that did not carry the flag, because a seat's first turn can
+  // begin before the engine has recorded it.
+  const isEngineSeat = sessionId => sessionId !== undefined
+    && (rt.taskOwners?.get(sessionId)?.memoryless === true || rt.pipelineTaskOf?.(sessionId) !== undefined)
+
   function sectionFor(sessionId) {
     if (sessionId === undefined) return ''
+    if (isEngineSeat(sessionId)) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined) return ''
     // A section frozen under another role (made a Main Bot or a group admin since, or no
@@ -958,6 +968,7 @@ export function install(rt) {
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted || !Array.isArray(decision.messages)) return decision
+    if (isEngineSeat(agent.id)) return decision
     await rt.load()
     const roomId = roomIdOf(agent.id)
     const bot = rt.botOf(rt.selfOf(agent.id))

@@ -2226,7 +2226,15 @@ export function install(rt) {
     const stored = { ...task, sessionId, segments: [], startSeq, ...(workDir !== undefined ? { workDir } : {}) }
     ;(bot.tasks ??= []).push(stored)
     rt.chatOwners.set(sessionId, bot.id)
-    rt.taskOwners.set(sessionId, { botId: bot.id, taskId: task.id, ...(room ? { roomId: room.id } : {}) })
+    rt.taskOwners.set(sessionId, {
+      botId: bot.id,
+      taskId: task.id,
+      ...(room ? { roomId: room.id } : {}),
+      // Recorded at creation, before the first turn: the memory hooks ask this at the
+      // first step, and an engine task's dispatch mapping only exists after startTask
+      // returns.
+      ...(task.memoryless === true ? { memoryless: true } : {}),
+    })
     await rt.save()
     const now = await freshRoute(bot, sourceAgent?.session)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) {

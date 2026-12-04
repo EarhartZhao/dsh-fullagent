@@ -745,7 +745,10 @@ export function createEngineAdapter({
     dispatching.add(effect.taskId)
     let started
     try {
-      started = await dispatcher(sessionId, { title, brief: finalBrief, workdir })
+      // `memoryless`: the seat is a sub-agent, so the host must not put the Bot's memory
+      // in front of it. Set here, at creation, because the seat's first turn can start
+      // before this adapter has recorded the task in its own map.
+      started = await dispatcher(sessionId, { title, brief: finalBrief, workdir, memoryless: true })
     } catch (error) {
       dispatching.delete(effect.taskId)
       throw error
