@@ -78,12 +78,27 @@ export async function startEnv({ team = makeTeam(), forkImpl, jobsList = () => [
       requestHeader: () => undefined,
       snapshotEvents: () => [...events],
     }
+    const tools = []
     const agent = {
       id,
       session,
+      tools,
       status: 'idle',
       ctx: {
-        tools: { register: () => () => {}, restrict: () => () => {} },
+        // Record what the team scoped onto this Agent: a seat must not even see the
+        // memory tools, and asserting on this list is asserting on the real scope.
+        tools: {
+          // The returned lift removes the registration, as `shareBotTools` expects: a
+          // seat scoped before it was known to be one has its tools taken back out.
+          register: (tool) => {
+            tools.push(tool?.name)
+            return () => {
+              const at = tools.lastIndexOf(tool?.name)
+              if (at >= 0) tools.splice(at, 1)
+            }
+          },
+          restrict: () => () => {},
+        },
         on: () => () => {},
         effect: fn => fn?.(),
       },

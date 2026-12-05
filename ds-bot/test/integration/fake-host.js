@@ -73,6 +73,7 @@ export function createFakeHost({ dir, runCheck = true, bots = DEFAULT_BOTS, room
       const task = {
         id: `task-${++count}`, sessionId: `session-${count}`,
         title: options.title, brief: options.brief, workdir: options.workdir,
+        memoryless: options.memoryless === true,
         roomId: room.id, status: 'working', from: fromSessionId,
       }
       tasks.push(task)
