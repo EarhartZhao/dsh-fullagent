@@ -21,8 +21,11 @@ export function overviewOf(rt) {
 
 // What the tool answers: the same text a room panel would render for the same runs, one
 // line per run, plus those rows as data. Read-only — nothing here touches a run.
-export function answerOverview(rt, exec) {
+export function answerOverview(rt, exec, options = {}) {
   if (!rt?.isMain?.(rt?.selfOf?.(exec?.agent?.id))) return MAIN_ONLY
   const view = overviewOf(rt)
-  return JSON.stringify({ text: view.text, rows: view.rows })
+  // `inventory` answers "what could be cleaned" from the same host state the rows come
+  // from: one reader, so the list and the counts can never disagree.
+  const inventory = options.inventory === true && typeof rt?.engineInventory === 'function' ? rt.engineInventory() : undefined
+  return JSON.stringify({ text: view.text, rows: view.rows, ...(inventory === undefined ? {} : { inventory }) })
 }

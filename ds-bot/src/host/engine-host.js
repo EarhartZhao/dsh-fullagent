@@ -1,9 +1,9 @@
 // Engine lifetime on the host: one adapter per room, rebuilt from disk after a
 // restart, disposed when the room goes away. The adapter owns the Run; this module
 // only keeps the registry and the default run directory.
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs'
 import { cpus } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createEngineAdapter, validatePipelineDefinition } from './engine-adapter.js'
 import { parse as parsePipelineDefinition } from './engine/graph.js'
@@ -271,6 +271,288 @@ export async function startEngineRun(rt, roomId, input = {}) {
   }
 }
 
+// Where a room's engine directory sits. One definition, because the ops tools read the
+// same tree the adapter writes: the reader and the writer must agree or the numbers lie.
+export function engineRootOf(rt, room) {
+  return room?.workDir === undefined || String(room.workDir).trim() === ''
+    ? join(rt.home, 'engine')
+    : join(room.workDir, '.dsh', 'engine')
+}
+
+export function runDirOfRoom(rt, room) {
+  return join(engineRootOf(rt, room), safe(room?.id ?? 'room'))
+}
+
+// The trash every clean puts a directory into: inside the same engine root, so the restore
+// is a rename and never a copy across file systems.
+export const ENGINE_TRASH = '.trash'
+
+function directoryBytes(dir, budget = { files: 4000 }) {
+  let total = 0
+  let files = 0
+  const walk = (path, depth) => {
+    if (depth > 8 || files >= budget.files) return
+    let entries
+    try {
+      entries = readdirSync(path, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (files >= budget.files) return
+      const full = join(path, entry.name)
+      try {
+        if (entry.isDirectory()) walk(full, depth + 1)
+        else if (entry.isFile()) {
+          total += statSync(full).size
+          files += 1
+        }
+      } catch {
+        // a file that vanished mid-walk is not worth failing the report for
+      }
+    }
+  }
+  walk(dir, 0)
+  return total
+}
+
+function readRunSnapshot(dir) {
+  try {
+    return JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+const lastTouchedOf = (dir, snapshot) => {
+  const stamp = Number.isFinite(snapshot?.updatedAt) ? snapshot.updatedAt : undefined
+  if (stamp !== undefined) return stamp
+  try {
+    return statSync(dir).mtimeMs
+  } catch {
+    return undefined
+  }
+}
+
+// What the host has on disk: the live runs it knows, the directories it could clean, and
+// what the trash already holds. Read-only: it never moves or deletes anything.
+export function engineInventory(rt) {
+  const rows = (rt.engineRuns?.().rows ?? [])
+  const runs = { total: rows.length, running: 0, paused: 0, finished: 0, queued: 0 }
+  for (const row of rows) {
+    if (row.status === 'running') runs.running += 1
+    else if (row.status === 'paused') runs.paused += 1
+    else if (row.status === 'completed' || row.status === 'failed') runs.finished += 1
+    if (row.queued === true) runs.queued += 1
+  }
+  const cleanable = []
+  const skipped = []
+  const roots = new Map()
+  const rooms = Object.values(rt.state?.rooms ?? {}).filter(room => room?.workDir !== undefined && String(room.workDir).trim() !== '')
+  // The shared fallback root (rooms without a folder cannot run, but a leftover directory
+  // from an older definition could be there) is scanned once.
+  const fallbackRoot = join(rt.home, 'engine')
+  if (existsSync(fallbackRoot)) roots.set(resolve(fallbackRoot), { root: fallbackRoot, room: undefined })
+  for (const room of rooms) {
+    const root = engineRootOf(rt, room)
+    if (!roots.has(resolve(root))) roots.set(resolve(root), { root, room })
+  }
+  let dirsTotal = 0
+  let live = 0
+  let unreadable = 0
+  let bytes = 0
+  let trash = { count: 0, bytes: 0 }
+  let emptyRooms = 0
+  for (const room of Object.values(rt.state?.rooms ?? {})) {
+    const own = runDirOfRoom(rt, room)
+    if (room?.engine === undefined && !existsSync(own)) emptyRooms += 1
+  }
+  for (const { root, room } of roots.values()) {
+    let entries = []
+    try {
+      entries = readdirSync(root, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const full = join(root, entry.name)
+      if (entry.name === ENGINE_TRASH) {
+        let trashEntries = []
+        try { trashEntries = readdirSync(full, { withFileTypes: true }) } catch { /* empty */ }
+        for (const item of trashEntries) {
+          if (!item.isDirectory()) continue
+          trash = { count: trash.count + 1, bytes: trash.bytes + directoryBytes(join(full, item.name)) }
+        }
+        continue
+      }
+      dirsTotal += 1
+      const isOwn = room === undefined ? false : entry.name === safe(room.id)
+      const adapter = isOwn ? rt.engines?.get(room.id) : rt.engines?.get(entry.name)
+      const liveAdapter = adapter?.journal?.state?.()
+      const snapshot = readRunSnapshot(full)
+      const size = directoryBytes(full)
+      const record = {
+        roomId: isOwn ? room.id : entry.name,
+        dir: full,
+        bytes: size,
+        lastTouchedAt: lastTouchedOf(full, snapshot) ?? null,
+        status: snapshot?.status ?? null,
+        runId: snapshot?.runId ?? null,
+        line: snapshot?.line ?? null,
+      }
+      const noEvents = !existsSync(join(full, 'events.jsonl')) && snapshot === undefined
+      if (noEvents) {
+        cleanable.push({ ...record, kind: 'empty' })
+        bytes += size
+        continue
+      }
+      if (snapshot === undefined) {
+        unreadable += 1
+        skipped.push({ ...record, kind: 'unreadable' })
+        continue
+      }
+      const runningNow = liveAdapter?.status === 'running' || liveAdapter?.status === 'paused'
+      if (runningNow || snapshot.status === 'running' || snapshot.status === 'paused') {
+        live += 1
+        skipped.push({ ...record, kind: 'live' })
+        continue
+      }
+      if (isOwn && (snapshot.status === 'completed' || snapshot.status === 'failed')) {
+        cleanable.push({ ...record, kind: 'finished' })
+        bytes += size
+        continue
+      }
+      cleanable.push({ ...record, kind: 'orphan' })
+      bytes += size
+    }
+  }
+  return {
+    runs,
+    dirs: { total: dirsTotal, cleanable: cleanable.length, live, unreadable, bytes },
+    trash,
+    emptyRooms,
+    cleanable,
+    skipped,
+    // The gate's own counter, so the numbers in this report can be checked against it.
+    sessions: { running: rt.engineGate?.running?.() ?? 0, limit: rt.engineGate?.limit ?? null },
+  }
+}
+
+// Stop one line and nothing else. `core.failRun` writes the run's own journal, so the other
+// lines are untouched, and the host slots go back in the same pump.
+export async function stopEngineLine(rt, input = {}) {
+  const rows = rt.engineRuns?.().rows ?? []
+  const runId = typeof input.runId === 'string' && input.runId.trim() !== '' ? input.runId.trim() : undefined
+  const line = typeof input.line === 'string' && input.line.trim() !== '' ? input.line.trim() : undefined
+  const roomRef = typeof input.roomId === 'string' && input.roomId.trim() !== '' ? input.roomId.trim() : undefined
+  if (runId === undefined && line === undefined && roomRef === undefined) {
+    return { ok: false, code: 'bot/invalid', message: '"runId", "line" or "roomId" is required: name the task line to stop.' }
+  }
+  const row = runId !== undefined ? rows.find(item => item.runId === runId)
+    : line !== undefined ? rows.find(item => item.taskLine === line)
+      : rows.find(item => item.roomId === roomRef)
+  if (row === undefined) {
+    return {
+      ok: false,
+      code: 'bot/not-found',
+      message: `No task line matches that ${runId !== undefined ? '"runId"' : line !== undefined ? '"line"' : '"roomId"'}; call engine_overview with inventory to list them.`,
+    }
+  }
+  const adapter = rt.engines?.get(row.roomId)
+  if (adapter === undefined) {
+    return { ok: false, code: 'bot/not-found', message: `The line in room "${row.roomId}" is not driven by this process, so there is nothing to stop; if its run already ended, clean it with engine_clean.` }
+  }
+  const before = rt.engineGate?.running?.() ?? 0
+  const status = adapter.journal?.state?.()?.status
+  if (status !== 'running' && status !== 'paused') {
+    return {
+      ok: false,
+      code: 'IllegalTransition',
+      status,
+      message: `That line is ${status}; a finished line cannot be stopped. To remove its run directory use engine_clean.`,
+    }
+  }
+  await adapter.onGoalControl({ action: 'stop', reason: typeof input.reason === 'string' && input.reason.trim() !== '' ? input.reason.trim() : 'stopped from the host ops tool' })
+  await adapter.pump()
+  return {
+    ok: true,
+    roomId: row.roomId,
+    runId: adapter.journal.state().runId,
+    line: adapter.journal.state().line ?? null,
+    status: adapter.journal.state().status,
+    released: Math.max(0, before - (rt.engineGate?.running?.() ?? 0)),
+  }
+}
+
+// Move finished runs (and leftover engine directories) into the trash. Never a running or
+// paused line, never a directory whose state cannot be read, and never `rm -rf`: a move
+// into `.trash` is reversible, and a cleanup mistake here costs the whole batch.
+export async function cleanEngineRuns(rt, input = {}) {
+  const apply = input.apply === true
+  const olderThanMs = Number.isFinite(input.olderThanMs) && input.olderThanMs > 0 ? Math.floor(input.olderThanMs) : 0
+  const roomFilter = typeof input.roomId === 'string' && input.roomId.trim() !== '' ? input.roomId.trim() : undefined
+  const inventory = engineInventory(rt)
+  const now = Date.now()
+  const candidates = inventory.cleanable.filter(item => {
+    if (roomFilter !== undefined && item.roomId !== roomFilter) return false
+    if (olderThanMs > 0) {
+      if (!Number.isFinite(item.lastTouchedAt ?? NaN)) return false
+      if (now - item.lastTouchedAt < olderThanMs) return false
+    }
+    return true
+  })
+  const totalBytes = candidates.reduce((sum, item) => sum + (item.bytes ?? 0), 0)
+  const skipped = inventory.cleanable.filter(item => !candidates.includes(item)).map(item => ({ ...item, reason: roomFilter !== undefined && item.roomId !== roomFilter ? 'room-filter' : 'too-recent' }))
+  if (!apply) {
+    return {
+      ok: true,
+      apply: false,
+      candidates: candidates.map(item => ({ roomId: item.roomId, runId: item.runId, line: item.line, status: item.status, kind: item.kind, bytes: item.bytes, dir: item.dir })),
+      totalBytes,
+      skipped: [...skipped, ...inventory.skipped],
+      trash: inventory.trash,
+      note: 'Nothing was moved. Call again with apply: true to move these into .trash.',
+    }
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const moved = []
+  const failed = []
+  for (const item of candidates) {
+    // A finished run's adapter would write run.json back into a directory that moved:
+    // close it first, then move. The room keeps its history only in the trash now.
+    if (item.kind === 'finished') {
+      try {
+        rt.closeEngine?.(item.roomId)
+      } catch {
+        // a room already gone has nothing to close
+      }
+    }
+    const trashDir = join(resolve(item.dir, '..'), ENGINE_TRASH)
+    const target = join(trashDir, `${basename(item.dir)}-${stamp}`)
+    try {
+      mkdirSync(trashDir, { recursive: true })
+      renameSync(item.dir, target)
+      moved.push({ from: item.dir, to: target, bytes: item.bytes, roomId: item.roomId, kind: item.kind })
+      rt.warn?.('ds-bot: engine clean moved %s -> %s (%s bytes, %s)', item.dir, target, item.bytes, item.kind)
+    } catch (error) {
+      failed.push({ dir: item.dir, error: String(error?.message ?? error) })
+    }
+  }
+  const summary = `ds-bot: engine clean (apply) by the host: moved ${moved.length} director${moved.length === 1 ? 'y' : 'ies'}, ${totalBytes} bytes, failed ${failed.length}; trash now ${inventory.trash.count} item(s)`
+  rt.warn?.(summary)
+  return {
+    ok: true,
+    apply: true,
+    moved,
+    totalBytes,
+    failed,
+    skipped: [...skipped, ...inventory.skipped],
+    trash: { count: inventory.trash.count + moved.length, bytes: inventory.trash.bytes + totalBytes },
+    restore: 'Each moved directory can be restored with: mv "<to>" "<from>" (move it back out of .trash).',
+  }
+}
+
 export function install(rt, options = {}) {
   rt.engines = new Map()
   // The host ceiling: an explicit option (tests, a host that knows its machine) wins,
@@ -318,9 +600,7 @@ export function install(rt, options = {}) {
   // The run lives inside the room's own folder so every task it dispatches passes
   // startTask's "stay inside the group folder" check, and the DoD scripts that walk
   // up from a node directory find run.json.
-  const runDirOf = room => (room?.workDir === undefined
-    ? join(rt.home, 'engine', safe(room?.id ?? 'room'))
-    : join(room.workDir, '.dsh', 'engine', safe(room.id)))
+  const runDirOf = room => runDirOfRoom(rt, room)
 
   // Creates or returns the room's adapter. `pipeline` is the parsed definition the
   // caller already has; it is only needed to start a run, not to recover one.

@@ -16,7 +16,7 @@ import { viewCardText } from './parts.js'
 import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
 import { install as installBuiltinPacks } from './builtin-packs.js'
 import { answerOverview, MAIN_ONLY as OVERVIEW_MAIN_ONLY, OVERVIEW_TOOL } from './engine-overview.js'
-import { startEngineRun } from './engine-host.js'
+import { cleanEngineRuns, startEngineRun, stopEngineLine } from './engine-host.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
@@ -59,7 +59,7 @@ const WORKING_DIRECTORY_TOOL = 'working_directory'
 const ENGINE_TASK_DENIED = new Set([
   'group_goal', 'ask_user', 'ask_user_question', 'show_view', 'browser_handoff', 'request_secret',
   // A seat is work inside a line; starting another line from it would nest the layering.
-  'engine_start',
+  'engine_start', 'engine_stop', 'engine_clean',
 ])
 
 // The worker tools are not team tools: they are registered on one engine task
@@ -1654,13 +1654,15 @@ export function install(rt) {
   // content and the Main-Bot rule, so the same assertions cover both.
   rt.teamTools.push(defineTool({
     name: OVERVIEW_TOOL,
-    description: 'Main Bot only. Every engine run on this host in one call: one line per run (its group, its status and its own panel line), plus the same rows as data. Read-only — it never changes, starts or stops a run. Use it when the user asks how the runs are doing across the whole team.',
-    parameters: {},
+    description: 'Main Bot only. Every engine run on this host in one call: one line per run (its group, its status and its own panel line), plus the same rows as data. Read-only — it never changes, starts or stops a run. With inventory: true it also reports what could be cleaned (finished runs, orphan engine directories, the size of the trash, and how many sessions are in use).',
+    parameters: {
+      inventory: { type: 'boolean', description: 'Also report what could be cleaned and how much disk it takes. Read-only; nothing is moved.' },
+    },
     output,
-    async execute(_args, exec) {
+    async execute(args, exec) {
       await rt.load()
       if (!rt.isMain(rt.selfOf(exec.agent?.id))) return OVERVIEW_MAIN_ONLY
-      return answerOverview(rt, exec)
+      return answerOverview(rt, exec, { inventory: args?.inventory === true })
     },
   }))
 
@@ -1719,6 +1721,63 @@ export function install(rt) {
         queued: result.queued,
         queuePosition: result.queuePosition,
       })
+    },
+  }))
+
+  // Stop one line, and clean up what has already ended. Both are host operations, not run
+  // events: they log to the host, they never add an event kind, and the clean never deletes
+  // — a finished run is moved into `.trash` where a mistake can be undone.
+  rt.teamTools.push(defineTool({
+    name: 'engine_stop',
+    description: 'Main Bot only. Stop one task line (by runId, line or roomId) and leave every other line alone; the slots it held go back. A line that already ended cannot be stopped — clean its directory with engine_clean instead.',
+    parameters: {
+      runId: { type: 'string', description: 'The run id of the line to stop, as engine_overview shows it' },
+      line: { type: 'string', description: 'The task line id to stop, when the run id is not known' },
+      roomId: { type: 'string', description: 'Stop the line in this group chat' },
+      reason: { type: 'string', description: 'Why it is stopped; shown in the run history' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      if (rt.isEngineSeat?.(exec.agent?.id) === true) {
+        return JSON.stringify({ ok: false, code: 'bot/forbidden', message: 'An engine task cannot stop task lines; report to the agent that dispatched it.' })
+      }
+      if (!rt.isMain(rt.selfOf(exec.agent?.id))) {
+        return JSON.stringify({ ok: false, code: 'bot/forbidden', message: 'Only a Main Bot can stop a task line. Ask a Main Bot to stop it.' })
+      }
+      return JSON.stringify(await stopEngineLine(rt, args ?? {}))
+    },
+  }))
+
+  rt.teamTools.push(defineTool({
+    name: 'engine_clean',
+    description: 'Main Bot only. Clean up engine directories that have ended: finished runs, orphan engine directories and empty ones. Dry run by default — it lists what it would move and how many bytes, and moves nothing. With apply: true each directory is moved into .trash (never deleted, never `rm -rf`), and a running or paused line is never touched. Restore by moving a directory back out of .trash.',
+    parameters: {
+      apply: { type: 'boolean', description: 'Move the candidates into .trash. Omitted or false is a dry run that touches nothing' },
+      olderThanMs: { type: 'number', description: 'Only what has not been touched for at least this many milliseconds' },
+      roomId: { type: 'string', description: 'Only clean this group chat' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      if (rt.isEngineSeat?.(exec.agent?.id) === true) {
+        return JSON.stringify({ ok: false, code: 'bot/forbidden', message: 'An engine task cannot clean engine directories; report to the agent that dispatched it.' })
+      }
+      if (!rt.isMain(rt.selfOf(exec.agent?.id))) {
+        return JSON.stringify({ ok: false, code: 'bot/forbidden', message: 'Only a Main Bot can clean engine directories. Ask a Main Bot to clean them.' })
+      }
+      if (args?.apply !== undefined && typeof args.apply !== 'boolean') {
+        return JSON.stringify({ ok: false, code: 'bot/invalid', message: '"apply" must be true or false; anything else is refused rather than guessed.' })
+      }
+      if (args?.olderThanMs !== undefined && (!Number.isFinite(args.olderThanMs) || args.olderThanMs < 0)) {
+        return JSON.stringify({ ok: false, code: 'bot/invalid', message: '"olderThanMs" must be a number of milliseconds, zero or more.' })
+      }
+      if (args?.roomId !== undefined && typeof args.roomId !== 'string') {
+        return JSON.stringify({ ok: false, code: 'bot/invalid', message: '"roomId" must be a string.' })
+      }
+      const result = await cleanEngineRuns(rt, args ?? {})
+      await rt.save()
+      return JSON.stringify(result)
     },
   }))
 
