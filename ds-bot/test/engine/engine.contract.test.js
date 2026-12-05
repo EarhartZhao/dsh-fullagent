@@ -16,6 +16,10 @@ const DOD = {
   'artifact-exists': { cmd: 'node tools/artifact-exists.mjs {artifact}', expectExit: 0, timeoutMs: 60000, onFail: 'artifact missing' },
   'check-acceptance': { cmd: 'node tools/check-acceptance.mjs {artifact}', expectExit: 0, timeoutMs: 60000, onFail: 'acceptance missing' },
 }
+// 默认值变更时，既有用例要先分清自己在钉什么：
+// - 钉「缺省行为」的用例不许加开关（peer_send 默认拒绝由 integration 的 [P6-P1] 钉）；
+// - 钉「显式开启后的能力」的用例必须显式写上开关，否则测到的已经不是那个能力。
+// 这里 ③⑫⑬㉕ 是对话预算/边链用例，钉的是 peerToPeer: true 之后的能力。
 const pipeline = (nodes, extra = {}) => ({
   pipeline: 'test', version: 1, policyVersion: 7,
   quota: { tasksPerAgent: 20, workersPerTask: 4, depth: 3, globalRunning: 20 },
@@ -120,7 +124,7 @@ test('[②] 20 个 Task 同时提交不丢更新，重投同 id 只生效一次'
 })
 
 test('[③] 预算在提交路径上不被击穿：20 条对话只收 6 条', async (t) => {
-  const w = await started(t, [work('A', 'frontend'), work('B', 'backend')], { dialog: { pairLimit: 6, rootLimit: 100, hopLimit: 8, taskLimit: 60 } })
+  const w = await started(t, [work('A', 'frontend'), work('B', 'backend')], { dialog: { pairLimit: 6, rootLimit: 100, hopLimit: 8, taskLimit: 60, peerToPeer: true } })
   const from = w.taskIdOf('A')
   const to = w.taskIdOf('B')
   let accepted = 0
@@ -134,7 +138,9 @@ test('[③] 预算在提交路径上不被击穿：20 条对话只收 6 条', as
 })
 
 test('[⑫] 对话计数按 Task 对累计，回复计入同一对', async (t) => {
-  const w = await started(t, [work('A', 'frontend'), work('B', 'backend')])
+  const w = await started(t, [work('A', 'frontend'), work('B', 'backend')], {
+    dialog: { pairLimit: 20, rootLimit: 100, hopLimit: 8, taskLimit: 60, peerToPeer: true },
+  })
   const from = w.taskIdOf('A')
   const to = w.taskIdOf('B')
   assert.equal(w.attempt(() => w.core.peer(w.snapshot(), { from, to, path: [from], kind: 'request' })).error, undefined)
@@ -449,7 +455,9 @@ test('[㉑] review 三校验 + 两轮 fail 升级', async (t) => {
 // 对话（⑬㉕）与 core 边界（X1）
 // ---------------------------------------------------------------------------
 test('[⑬] 伪造边链与真实环：前者 path-invalid，后者 cycle', async (t) => {
-  const w = await started(t, [work('A', 'frontend'), work('B', 'backend'), work('C', 'ops')])
+  const w = await started(t, [work('A', 'frontend'), work('B', 'backend'), work('C', 'ops')], {
+    dialog: { pairLimit: 20, rootLimit: 100, hopLimit: 8, taskLimit: 60, peerToPeer: true },
+  })
   const A = w.taskIdOf('A')
   const B = w.taskIdOf('B')
   const C = w.taskIdOf('C')
@@ -465,7 +473,7 @@ test('[⑬] 伪造边链与真实环：前者 path-invalid，后者 cycle', asyn
 
 test('[㉕] 对话预算：链 6 轮封顶，第 7 轮升级到角色 agent', async (t) => {
   const w = await started(t, [work('A', 'frontend'), work('B', 'backend')], {
-    dialog: { pairLimit: 100, rootLimit: 100, hopLimit: 6, taskLimit: 100 },
+    dialog: { pairLimit: 100, rootLimit: 100, hopLimit: 6, taskLimit: 100, peerToPeer: true },
   })
   let path = [w.taskIdOf('A')]
   const results = []
