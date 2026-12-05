@@ -12,6 +12,8 @@ export function dialogConfig(state) {
     rootLimit: Number.isInteger(config.rootLimit) ? config.rootLimit : DIALOG_DEFAULT.rootLimit,
     hopLimit: Number.isInteger(config.hopLimit) ? config.hopLimit : DIALOG_DEFAULT.hopLimit,
     taskLimit: Number.isInteger(config.taskLimit) ? config.taskLimit : DIALOG_DEFAULT.taskLimit,
+    // Off unless the run asked for it: roles report to their task line, they do not chat.
+    peerToPeer: config.peerToPeer === true,
   }
 }
 
@@ -35,6 +37,9 @@ export function peer(state, input = {}) {
   // A task the engine cannot reach would make the sender believe it was heard. The
   // adapter passes the fact; a caller that does not know (core tests) leaves it out.
   if (input.targetReady === false) return refusal(base, 'no-session')
+  // Before the path checks: the reason must be "roles do not talk", not "your chain is
+  // malformed", or the sender learns the wrong lesson.
+  if (dialogConfig(state).peerToPeer !== true) return refusal({ ...base, rootId: path[0] }, 'peer-to-peer-disabled')
   if (path.length === 0) return refusal(base, 'path-invalid')
   const rootId = path[0]
   let root = state.roots[rootId]

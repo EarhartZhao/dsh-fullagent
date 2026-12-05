@@ -6,6 +6,7 @@ import { cpus } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createEngineAdapter, validatePipelineDefinition } from './engine-adapter.js'
+import { parse as parsePipelineDefinition } from './engine/graph.js'
 import { runsPanel } from './engine/panel.js'
 
 const safe = value => String(value).replace(/[^A-Za-z0-9._-]/g, '_')
@@ -204,6 +205,70 @@ export const HOST_RUNNING_ENV = 'DSH_BOT_ENGINE_RUNNING'
 
 function positiveInteger(value) {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
+}
+
+// One way to start a run, shared by the HTTP entry and the Main Bot's tool: the same
+// validation, the same directory rules, the same identity pass-through. `brief` is the
+// context the building agent prepared; it is applied when given, and the tool requires it
+// (a run without one makes its first node search the whole repo for the request).
+export async function startEngineRun(rt, roomId, input = {}) {
+  const room = rt.roomOf?.(String(roomId ?? ''))
+  if (room === undefined) {
+    return { ok: false, code: 'bot/not-found', message: `No group chat with id "${String(roomId ?? '')}" on this host.` }
+  }
+  const pipelineInput = input.pipeline
+  if (pipelineInput === null || typeof pipelineInput !== 'object' || Array.isArray(pipelineInput)) {
+    return {
+      ok: false,
+      code: 'bot/invalid',
+      message: '"pipeline" must be the parsed pipeline definition object. This plugin does not read YAML files, so pass the definition itself.',
+    }
+  }
+  const shape = taskLineRefusal(input)
+  if (shape !== undefined) return { ok: false, code: 'bot/invalid', message: shape }
+  const refusal = validateEnginePaths(room, {}) ?? validatePipelineDefinition(pipelineInput)
+  if (refusal !== undefined) return { ok: false, code: 'bot/refused', message: refusal }
+  // The full graph check before anything is created: a definition that only fails while
+  // parsing must not leave an adapter behind, or the room shows a run nobody can use.
+  try {
+    parsePipelineDefinition(pipelineInput)
+  } catch (error) {
+    if (error?.code === undefined) throw error
+    return { ok: false, code: error.code, message: String(error.message ?? error) }
+  }
+  const identity = taskLineInput(input)
+  const brief = typeof input.brief === 'string' ? input.brief.trim() : ''
+  const pipeline = brief === '' ? pipelineInput : { ...pipelineInput, brief }
+  const engine = rt.openEngine?.(room.id, { pipeline: pipelineInput, ...identity })
+  if (engine === undefined) return { ok: false, code: 'bot/refused', message: 'The engine is not available on this host.' }
+  let started
+  try {
+    started = await engine.start(pipeline, identity)
+  } catch (error) {
+    // A definition the graph check only catches while parsing is still a refusal of this
+    // request, not a crash of the caller: name it and create nothing.
+    if (error?.code === undefined) throw error
+    return { ok: false, code: error.code, message: String(error.message ?? error) }
+  }
+  if (started?.started === false) {
+    return {
+      ok: false,
+      code: 'bot/refused',
+      message: `This group chat already has a run in progress (${started.runId}); sign its gates or stop it before starting another line.`,
+    }
+  }
+  const state = engine.journal.state()
+  const row = (rt.engineRuns?.().rows ?? []).find(item => item.roomId === room.id)
+  return {
+    ok: true,
+    runId: state.runId,
+    line: state.line ?? state.runId,
+    ownerBot: state.ownerBot ?? null,
+    roomId: room.id,
+    room: room.name ?? room.id,
+    queued: row?.queued === true,
+    queuePosition: row?.queued === true ? row.queuePosition : null,
+  }
 }
 
 export function install(rt, options = {}) {

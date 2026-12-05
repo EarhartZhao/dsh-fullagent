@@ -184,11 +184,20 @@ export function parse(def) {
     ? { tokens: Math.floor(budgetInput.tokens) }
     : undefined
   const dialogInput = def.dialog ?? {}
+  // Roles do not talk to each other directly in the target layering: a task line dispatches
+  // roles, and a role reports to its line. Talking role-to-role is therefore off unless the
+  // pipeline asks for it — it is useful (it found a real cross-end bug) but it must never be
+  // the silent default. Written into the frozen definition only when declared, so every
+  // existing definition keeps the shape it had.
+  if (dialogInput.peerToPeer !== undefined && typeof dialogInput.peerToPeer !== 'boolean') {
+    fail('IllegalGraph', '"dialog.peerToPeer" must be true or false.', { field: 'peerToPeer', value: dialogInput.peerToPeer })
+  }
   const dialog = {
     pairLimit: Number.isInteger(dialogInput.pairLimit) ? dialogInput.pairLimit : 20,
     rootLimit: Number.isInteger(dialogInput.rootLimit) ? dialogInput.rootLimit : 6,
     hopLimit: Number.isInteger(dialogInput.hopLimit) ? dialogInput.hopLimit : 8,
     taskLimit: Number.isInteger(dialogInput.taskLimit) ? dialogInput.taskLimit : 60,
+    ...(dialogInput.peerToPeer === undefined ? {} : { peerToPeer: dialogInput.peerToPeer }),
   }
 
   const nodes = []

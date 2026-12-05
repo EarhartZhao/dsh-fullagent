@@ -152,6 +152,15 @@ function peerHint(taskId, state, node) {
     .map(need => [need, state.nodes?.[need]?.taskId])
     .filter(([, id]) => typeof id === 'string' && id !== '')
     .map(([need, id]) => `${need}=${id}`)
+  // The layering says a role reports to its task line, not to the other roles, so the
+  // default has to be stated here: an agent that only learns it from a refusal has
+  // already spent a turn on it.
+  if (state.pipeline?.dialog?.peerToPeer !== true) {
+    return [
+      `You are engine task "${taskId}". peer_send is disabled in this run: roles do not talk to each other directly, they report to their task line.`,
+      'If you need another part of the work changed or confirmed, put it in your report — the agent that dispatched you decides what happens next.',
+    ].join('\n')
+  }
   const lines = [`You are engine task "${taskId}". To ask another task of this run something, use peer_send({ to, text, path }) with your own task id last in the path; the engine relays it and applies the talk budget.`]
   if (seats.length > 0) lines.push(`Upstream task seats: ${seats.join(', ')}.`)
   return lines.join('\n')
@@ -2583,7 +2592,9 @@ export function createEngineAdapter({
         code: reason,
         error: 'PEER_REJECTED',
         reason,
-        message: `peer_send was refused: ${reason}. Escalate to your role agent instead of retrying.`,
+        message: reason === 'peer-to-peer-disabled'
+          ? 'peer_send 被拒（peer-to-peer-disabled）：角色之间不直接对话，请把需要协调的事报告给你所属的任务线（主-子agent），由它决定下一步；不要重试。'
+          : `peer_send was refused: ${reason}. Report it to the agent that dispatched you instead of retrying.`,
       }
     }
     // Accepted: the event is the audit record and stays even if delivery fails; the

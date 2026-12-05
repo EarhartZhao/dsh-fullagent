@@ -16,6 +16,7 @@ import { viewCardText } from './parts.js'
 import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
 import { install as installBuiltinPacks } from './builtin-packs.js'
 import { answerOverview, MAIN_ONLY as OVERVIEW_MAIN_ONLY, OVERVIEW_TOOL } from './engine-overview.js'
+import { startEngineRun } from './engine-host.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
 export const GROUP_REF = { type: 'string', required: true, description: 'Exact group chat name from list_bots' }
@@ -57,6 +58,8 @@ const WORKING_DIRECTORY_TOOL = 'working_directory'
 // worker tools are separate: only a manager gets those (checked in the guard).
 const ENGINE_TASK_DENIED = new Set([
   'group_goal', 'ask_user', 'ask_user_question', 'show_view', 'browser_handoff', 'request_secret',
+  // A seat is work inside a line; starting another line from it would nest the layering.
+  'engine_start',
 ])
 
 // The worker tools are not team tools: they are registered on one engine task
@@ -1658,6 +1661,64 @@ export function install(rt) {
       await rt.load()
       if (!rt.isMain(rt.selfOf(exec.agent?.id))) return OVERVIEW_MAIN_ONLY
       return answerOverview(rt, exec)
+    },
+  }))
+
+  // The Main Bot's door to starting a task line. Same path as the HTTP entry (one function,
+  // one validation), same Main-Bot rule as the overview, and the brief is required: it is
+  // the context the building agent prepared, and a line without it makes its first node
+  // search the whole repo for the request.
+  rt.teamTools.push(defineTool({
+    name: 'engine_start',
+    description: 'Main Bot only. Start one task line (one engine run) in a group chat of this team: it dispatches the roles itself, keeps its own journal and gates, and shows up in the room panel and the host overview. Pass the parsed pipeline definition and the brief you prepared for it. Never invent a brief and never fill in the builder on your own.',
+    parameters: {
+      // Checked in `execute`, not by the schema: a refused call has to come back as a
+      // sentence that names the parameter, not as a thrown argument error.
+      roomId: { type: 'string', description: 'Group chat id, or its name; the line runs inside that group folder. Required.' },
+      pipeline: { type: 'object', additionalProperties: true, description: 'The parsed pipeline definition (pipeline, nodes, quota, dialog, dodRegistry as an object). Not a file path: this plugin does not read YAML. Required.' },
+      brief: { type: 'string', description: 'The context the building agent prepared for this line: the user\'s request as it should reach the first node. Required.' },
+      line: { type: 'string', description: 'Task line id; defaults to the run id' },
+      ownerBot: { type: 'string', description: 'The Bot that built this line; defaults to none' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      if (rt.isEngineSeat?.(exec.agent?.id) === true) {
+        return JSON.stringify({ ok: false, code: 'bot/forbidden', message: 'An engine task cannot start another task line; report to the agent that dispatched it.' })
+      }
+      const self = rt.selfOf(exec.agent?.id)
+      if (!rt.isMain(self)) {
+        return JSON.stringify({ ok: false, code: 'bot/forbidden', message: 'Only a Main Bot can start a task line. Ask a Main Bot to start it.' })
+      }
+      const ref = String(args.roomId ?? args.room ?? '').trim()
+      if (ref === '') {
+        return JSON.stringify({ ok: false, code: 'bot/invalid', message: '"roomId" is required: name the group chat whose task line you are starting.' })
+      }
+      const room = rt.roomOf?.(ref) ?? (rt.findRooms?.(ref) ?? [])[0]
+      if (room === undefined) {
+        return JSON.stringify({ ok: false, code: 'bot/not-found', message: `No group chat called "${ref}": the "roomId" must name one of this team's groups.` })
+      }
+      const brief = typeof args.brief === 'string' ? args.brief.trim() : ''
+      if (brief === '') {
+        return JSON.stringify({ ok: false, code: 'bot/invalid', message: '"brief" is required: it is the context the building agent prepared for this task line, and a line without one makes its first node search the whole repo for the request.' })
+      }
+      const result = await startEngineRun(rt, room.id, {
+        pipeline: args.pipeline,
+        brief,
+        ...(args.line === undefined ? {} : { line: args.line }),
+        ...(args.ownerBot === undefined ? {} : { ownerBot: args.ownerBot }),
+      })
+      if (result.ok !== true) return JSON.stringify({ ok: false, code: result.code, message: result.message })
+      await rt.save()
+      return JSON.stringify({
+        ok: true,
+        runId: result.runId,
+        line: result.line,
+        roomId: result.roomId,
+        room: result.room,
+        queued: result.queued,
+        queuePosition: result.queuePosition,
+      })
     },
   }))
 
