@@ -729,7 +729,10 @@ export function install(rt, options = {}) {
   Object.assign(rt, {
     engines: rt.engines, openEngine, pipelineEngineOf, pipelineTaskOf, engineRuns, recoverEngines, closeEngine,
     // The ops tools call these through `rt` (the overview asks `rt.engineInventory`), so
-    // they must be here and not only exported: one host, one place to look for them.
-    engineInventory, stopEngineLine, cleanEngineRuns,
+    // they are bound to this host: calling the plain function through `rt` would pass no
+    // `rt` at all and read its properties off undefined.
+    engineInventory: () => engineInventory(rt),
+    engineStop: (input) => stopEngineLine(rt, input),
+    engineClean: (input) => cleanEngineRuns(rt, input),
   })
 }
