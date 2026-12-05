@@ -233,6 +233,45 @@ test('[P7-C3] 过滤：olderThanMs 与 roomId 都生效；.trash 不再当候选
   assert.ok(inventory.trash.bytes > 0)
 })
 
+// ---------------------------------------------------------------------------
+// 挂载完整性
+//
+// 真机上两次 bug 的共同处：直接 import `engineInventory` 调用是通的，但总览走的是
+// `rt.engineInventory()`——第一次函数没挂到 rt（静默省略 inventory），第二次挂上了却
+// 没绑 rt（读 undefined 的属性直接报错）。fake host 里 rt 是同一对象，直接 import 调用
+// 永远测不出来，所以这里必须**当方法调用**，并且用列表钉住“哪些宿主方法必须在 rt 上”。
+// ---------------------------------------------------------------------------
+test('[P7-M1] rt.engineInventory() 作为 rt 上的方法调用能拿到计数（不是直接 import 那个函数）', async (t) => {
+  const env = await ready(t, ['room-a', 'room-b'])
+  await startGateLine(env, 'room-a')
+  writeRunDir(ownDirOf(env, 'room-b'))
+
+  assert.equal(typeof env.rt.engineInventory, 'function', '必须挂在 rt 上：直接 import 调用测不出「忘了挂」')
+  // 总览就是这么调的：不带参数，rt 由挂在 rt 上的那个方法自己带进去。
+  const inv = env.rt.engineInventory()
+  for (const key of ['runs', 'dirs', 'trash', 'emptyRooms', 'cleanable']) assert.ok(key in inv, `缺少 ${key}`)
+  assert.equal(typeof inv.dirs.total, 'number')
+  assert.ok(inv.dirs.total >= 2, '盘上至少两个目录')
+  assert.ok(inv.cleanable.some(item => item.kind === 'finished'), '要能读到已结束 run')
+  // 连调两次：未绑 rt 的写法第二次会读 undefined 的属性，直接炸。
+  assert.equal(typeof env.rt.engineInventory().dirs.cleanable, 'number')
+})
+
+test('[P7-M2] 宿主方法挂载完整性：列表驱动，漏挂一个都会红', async (t) => {
+  const env = await ready(t, [])
+  // 新增会挂在 rt 上的宿主方法时，把名字加进这张表——漏挂就会在这里红。
+  const METHODS = [
+    'openEngine', 'pipelineEngineOf', 'pipelineTaskOf', 'engineRuns', 'recoverEngines', 'closeEngine',
+    'engineInventory', 'engineStop', 'engineClean',
+  ]
+  for (const name of METHODS) assert.equal(typeof env.rt[name], 'function', `${name} 必须作为方法挂在 rt 上`)
+
+  // 三个 ops 方法必须自带 rt 绑定：不传 rt 也能工作（真机第二次 bug 就是这里）。
+  assert.doesNotThrow(() => env.rt.engineInventory())
+  assert.equal((await env.rt.engineStop({ runId: 'no-such-run' }))?.ok, false)
+  assert.equal((await env.rt.engineClean({}))?.ok, true)
+})
+
 test('[P7-P1] 权限：三个工具都 Main Bot only；席位调用被拒；事件 kind 集合不变', async (t) => {
   const env = await ready(t, ['room-a'])
   for (const name of ['engine_overview', 'engine_stop', 'engine_clean']) {
