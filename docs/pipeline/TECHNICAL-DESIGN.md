@@ -227,6 +227,30 @@ depth 3: N = R × (1 + T + T·W)
 - 真机实测一例：`limit = 45000`，在 `150034` 时暂停，最终 `343509`（**763%**）——原因是暂停那一刻还有回合在跑、样本陆续到达；
 - 所以 token 预算的定位是**成本熔断阀**，不是**精确配额**；要更紧就把 limit 设在预期花费的下方。
 
+### 4.7 席位的上下文与记忆（P5）
+
+**席位只拿 brief，不继承构建方的任何上下文——包括记忆。** 角色 agent 在**自己的聊天里**有记忆，那是它自己的对话；它派出去的席位不带走。
+
+**判据**：`rt.isEngineSeat(id)`——**创建时标记 `memoryless` 优先，dispatch 映射兜底**。标记持久化在 `bot.tasks[]`，重建索引（`indexSessions`）**必须带上**——漏了这一步，重启窗口里席位就会重新长出记忆。
+
+**席位不注入任何记忆**：
+
+- 系统提示的记忆段为空；
+- `agent/pre-step` 不产生群记忆快照、变更播报、召回；
+- 不挂 `bot_recall` / `bot_remember` / `bot_forget`；
+- 不挂 `read_group_chat`（`read_own_chat` 保留——那是它自己的对话历史）。
+
+**两道防线**：
+
+1. **不挂载**是主防线；
+2. **工具本体 execute 里用同一判据守卫**是第二道——实测过：标记丢了、工具挂上了，就能从席位里读出房间内容。
+
+**不许一刀切**：角色 agent 自己的聊天与后台任务**仍然有记忆**。
+
+**`parts.js` fork 分支的边界**：它服务的是「Bot 自己在默认目录起的后台任务」；引擎席位**永远传节点目录、不走这个分支**。不要在不先决定这条边界的前提下把 fork 改成新会话——那会同时改掉非席位后台任务的语义。
+
+**验证方法的教训**：问模型「你有没有某能力」，得到的是它对问题的**模仿**（它会顺着你的问法编）。必须让它**真调用一次**看结果——P5 用例就是这么写的。
+
 ---
 
 ## 5. 状态（事件溯源）
@@ -637,6 +661,8 @@ M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker 
 - **升级**：`state.escalations` **每条链一条**，同时含发起方 `owner` 与目标方 `toOwner`；房间再发**一条**非阻塞通知（按"新升级出现"判，只发一次）。
 - 目标 task 存在但本进程没有它的席位 → `no-session` 拒绝并升级，不许静默丢。
 
+**是否允许横向对话由 `dialog.peerToPeer` 控制，缺省关**（§9.4）；关时 `peer_send` 直接返回 `peer-to-peer-disabled`，不投递。
+
 #### 投递方式（真机修正）
 
 - **目标回合正在跑** → 用 `steer: true`（DSH 专门用来切进正在跑的回合的那一门），消息落在**当轮**里。
@@ -653,6 +679,17 @@ M4 起补上入口（`peer_send`，挂在**每个**引擎席位：node / worker 
 `BudgetExceeded` 是信号不是错误：两个 Task 谈不拢 → 角色 Agent 裁决 → 裁不了上 Conductor → 再上人（走 §11）。
 
 ---
+
+### 9.4 角色边界：Task 间对话默认关（P6）
+
+`dialog.peerToPeer` 缺省 **false**；非 boolean 是定义错误 `IllegalGraph{field:'peerToPeer', value}`（**不带 `dialog.` 前缀**，便于人按字段名直接找）。
+
+- 默认拒绝：`reason:'peer-to-peer-disabled'`，落 `peer.rejected`，**不落 `peer.message`、不投递、不计 `dialogs`**；升级照旧走 §9.3。
+- 派单 brief 里写明「本 run 禁用横向对话，去报告给你的任务线」——否则 agent 会反复尝试发消息。
+
+**破坏性变更**：`peer_send` 从默认可用变成默认拒绝，**正在跑的旧 run 也受影响**（冻结定义没有该字段 = 关）。要恢复必须在定义里显式写 `dialog.peerToPeer: true`。见 §21。
+
+
 
 ## 10. 失败、恢复与责任
 
@@ -964,6 +1001,16 @@ timer(deadline)─┘
 5. **循环**：续期轮里 manager 又拆了新 worker，就再等一轮；depth 与名额仍由 core 兜住，不额外加限制。
 6. **为什么不能靠「同一会话再投一条消息」**：DS Bot 的 task 在回合结束时就结算了，那个会话不再是可唤醒的席位。真机证据：events 只到 worker 的 `task.reported`，manager 没有任何 report，relay 投过去落到了**群会话**——节点永远等不到交付。
 
+### 12.7 `engine_start` 工具（P6）
+
+与 `channel.js` 的 HTTP `engine-start` **共用 `startEngineRun()` 一条通路**——两个入口不许各写一套校验。
+
+- **谁能用**：Main Bot only；引擎席位拒绝；非 Main 返回一句说明。
+- **必填**：`room`、`pipeline`（**已解析的对象，不读 YAML**）、`brief`（**必填**）。
+- **可选**：`line` / `ownerBot`，口径与 HTTP 相同（trim；空白按缺省；非字符串或超 200 字符结构化拒绝）。
+- 拒绝时**必须点出是哪个参数不对**。
+- 成功返回 `{ ok, runId, line, roomId, queued, queuePosition }`；**任务线满仍成功创建**，`queued: true`（排队不是失败）。
+
 ---
 
 ## 13. 成本模型
@@ -1181,3 +1228,49 @@ DS-Bot 已经有 `parts.js` + `steward.js` 一整套：上下文到阈值时写 
 2. **`snapshot.md` 渲染器**：`run.json` → 固定格式几十行，纯机器生成。
 3. **rehydrate check**：五问 + 列表相等，失败重压。
 4. **压缩阈值接线**：DS-Bot 已有 `checkRatio`/`checkTokens` 配置，接到我们的 60%/85% 上，不要另写一套。
+
+---
+
+## 20. 宿主运维：查 / 停 / 清（P7）
+
+三个工具都是 **Main-only**、引擎席位拒绝、非法参数点名字段。
+
+### 20.1 查：`engine_overview{inventory:true}`
+
+不新增 `engine_status`；`inventory` 缺省不出现该字段，**旧返回一字不变**。
+
+返回：`runs`（total/running/paused/finished/queued）、`dirs`（total/cleanable/live/unreadable/bytes）、`trash: {count, bytes}`、`emptyRooms`、`cleanable[]`（roomId/runId/line/status/kind/bytes/lastTouchedAt）、`skipped[]`、`sessions`。
+
+`trash{count,bytes}` 是重点：P7 之前，回收站占了多少**没有任何一处能看见**，全靠人工 `ls`。
+
+### 20.2 停：`engine_stop{runId|line|roomId, reason?}`
+
+复用 `core.failRun`（落 `run.failed`，**不新增事件 kind**）；只写那一条 run 的 journal；停完 `pump()`，名额当轮归还。
+
+已结束的线拒绝时**要指路**，不能只说不行：`That line is completed; a finished line cannot be stopped. To remove its run directory use engine_clean.`
+
+### 20.3 清：`engine_clean{apply?, olderThanMs?, roomId?}`
+
+- **默认 dry-run**，`apply: true` 才动；
+- **只移不删**：进 `<engineRoot>/.trash/<name>-<ts>/`，返回 `moved[]` 与**可照做的 `restore`** 说明；
+- **永不删**：`running` / `paused` / driven / unreadable；
+- 已结束的 run 先 `closeEngine` dispose 再移；
+- `.trash` **自己不出现在候选里**；
+- `rt.warn` 汇总 + 每条明细；
+- **不新增事件 kind**——宿主运维不是 run 事件。
+
+### 20.4 一条教训
+
+**「挂到 `rt` 上」的路径 fake host 覆盖不到**：fake host 的 `rt` 是同一个对象，`import` 函数直接调与「当方法挂在 `rt` 上调」是两条不同的路。P7 真机两次翻车都不是逻辑错，是挂载错（一次没挂上、一次挂上但没绑 `rt`）。
+
+所以：新增宿主方法要加进**挂载完整性表**（逐个 `typeof === 'function'`），ops 函数要有「经 `rt.xxx()` 调用」的断言。这和 M2 的 `rt.engineOf` 被覆盖是同一类问题——都是「接口在、但走不到」。
+
+---
+
+## 21. 破坏性变更
+
+判定口径：**只要「旧定义 + 新代码」的行为会变，就算破坏性变更**，必须登记在这张表里，不能只写进某一节的说明。
+
+| 版本 | 变更 | 影响 | 恢复方式 |
+|---|---|---|---|
+| P6 | `peer_send` 从默认可用变为默认拒绝（`dialog.peerToPeer` 缺省 `false`） | **正在跑的旧 run 也受影响**：冻结定义里没有该字段 = 关；跨任务横聊会直接拿到 `peer-to-peer-disabled` | 在定义里显式写 `dialog.peerToPeer: true` |
