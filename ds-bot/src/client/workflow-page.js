@@ -9,6 +9,7 @@
 // that is not drawn is a hint, not a permission.
 import { createElement as h, useState } from 'react'
 import { t } from './i18n.js'
+import { DIR_KIND, NODE_STATUS, SEAT_STATUS, TONE, lineProgress, lineStateText, lineTone, visibleSeats, wordOf } from './workflow-lines.js'
 
 const text = value => (typeof value === 'string' ? value : value === null || value === undefined ? '' : String(value))
 const list = value => (Array.isArray(value) ? value : [])
@@ -27,14 +28,6 @@ const bytesOf = (value) => {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
 const shortHash = value => (text(value).slice(0, 12) || '—')
-
-// The words the rest of the interface already uses for these states.
-const LINE_STATUS = { created: 'Created', running: 'Running', paused: 'Paused', completed: 'Completed', failed: 'Failed' }
-const NODE_STATUS = { created: 'Created', pending: 'Pending', active: 'Active', passed: 'Passed', blocked: 'Blocked', stale: 'Stale', changes_requested: 'Changes requested' }
-const SEAT_STATUS = { queued: 'Queued', working: 'Active', blocked: 'Blocked', reported: 'Completed', failed: 'Failed', handback: 'Finished', lost: 'Failed' }
-const DIR_KIND = { finished: 'Finished', empty: 'Empty', orphan: 'Orphan', live: 'Live', unreadable: 'Unreadable' }
-const TONE = { running: 'ok', completed: 'ok', passed: 'ok', active: 'ok', failed: 'bad', blocked: 'bad', paused: 'warn', queued: 'warn', changes_requested: 'warn', stale: 'warn', live: 'warn', unreadable: 'bad' }
-const wordOf = (table, key) => (Object.hasOwn(table, key) ? t(table[key]) : text(key) || '—')
 
 const chip = (tone, body) => h('span', { className: 'bt-wf-chip', 'data-tone': tone ?? undefined }, body)
 const meta = (label, value) => h('span', { key: label, className: 'bt-wf-meta' },
@@ -76,11 +69,9 @@ const confirmActions = (onCancel, onConfirm, confirmLabel, busy) => h('div', { c
 
 function LineButton({ row, room, bots, active, onPick }) {
   const roomId = text(row?.roomId)
-  const total = count(row?.nodes)
-  const passed = count(room?.engine?.progress?.passed)
+  const info = lineProgress({ row, room })
   const builder = bots[text(row?.ownerBot)]?.name
-  const budget = count(row?.budget)
-  const tone = row?.queued === true ? 'warn' : (TONE[row?.status] ?? null)
+  const tone = info?.tone ?? lineTone(row)
   return h('button', {
     key: roomId || text(row?.runId),
     type: 'button',
@@ -91,14 +82,14 @@ function LineButton({ row, room, bots, active, onPick }) {
   h('span', { className: 'bt-wf-line-top' },
     h('span', { className: 'bt-wf-dot', 'data-tone': tone ?? 'gray', 'aria-hidden': true }),
     h('span', { className: 'bt-wf-name' }, text(room?.name) || text(row?.taskLine) || roomId || '—'),
-    chip(tone, row?.queued === true ? t('Queued · #{n}', { n: count(row?.queuePosition) ?? '?' }) : wordOf(LINE_STATUS, row?.status))),
+    chip(tone, info?.state ?? lineStateText(row))),
   h('span', { className: 'bt-wf-line-meta' },
     h('span', { className: 'bt-wf-code' }, text(row?.taskLine) || roomId || '—'),
     builder ? h('span', null, `${t('Owner')} ${builder}`) : null,
-    total === null && passed === null
+    info === null ? null : h('span', null, info.parts.slice(0, 1).join('')),
+    info?.budget === null || info?.budget === undefined
       ? null
-      : h('span', null, passed === null ? `${t('Nodes')} ${total ?? '—'}` : `${passed}/${total ?? '—'}`),
-    budget === null ? null : h('span', null, `${t('Budget')} ${Math.round(budget * 100)}%`)))
+      : h('span', null, `${t('Budget')} ${Math.round(info.budget * 100)}%`)))
 }
 
 function NodeTile({ node, onRetry, busy }) {
@@ -243,14 +234,13 @@ function LineDetail({ row, room, bots, Section, pending, busy, onAsk, onCancel, 
   const engine = room?.engine
   const nodes = list(engine?.nodes)
   const gates = list(engine?.gates)
-  const seats = list(engine?.tasks)
-    .filter(seat => seat !== null && typeof seat === 'object')
-    .filter(seat => text(seat.lastText) !== '' || ['queued', 'working', 'blocked'].includes(text(seat.status)))
-  const total = count(engine?.progress?.total) ?? count(row?.nodes)
-  const passed = count(engine?.progress?.passed)
-  const budget = count(row?.budget)
+  const seats = visibleSeats(engine)
+  const info = lineProgress({ row, room })
+  const total = info?.total ?? null
+  const passed = info?.passed ?? null
+  const budget = info?.budget ?? null
   const builder = bots[text(row?.ownerBot)]?.name
-  const tone = row?.queued === true ? 'warn' : (TONE[row?.status] ?? null)
+  const tone = info?.tone ?? lineTone(row)
   const roomId = text(row?.roomId)
   const stoppable = text(row?.status) === 'running' || text(row?.status) === 'paused'
   const stopped = pending?.kind === 'stop' && pending?.id === roomId
@@ -258,7 +248,7 @@ function LineDetail({ row, room, bots, Section, pending, busy, onAsk, onCancel, 
     h('div', { className: 'bt-wf-detail-head' },
       h('div', { className: 'bt-wf-title-row' },
         h('span', { className: 'bt-wf-title' }, text(room?.name) || text(row?.taskLine) || roomId || '—'),
-        chip(tone, row?.queued === true ? t('Queued · #{n}', { n: count(row?.queuePosition) ?? '?' }) : wordOf(LINE_STATUS, row?.status)),
+        chip(tone, info?.state ?? lineStateText(row)),
         stoppable ? actionButton('stop', t('Stop this line'), () => onStop(roomId), { busy, tone: 'danger' }) : null),
       h('div', { className: 'bt-wf-metas' },
         meta(t('Task line'), h('span', { className: 'bt-wf-code' }, text(row?.taskLine) || '—')),
