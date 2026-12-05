@@ -916,6 +916,15 @@ panel(state, { now }) -> {
 - **危险动作内联两步确认**（签 / 打断 / 停线 / 清理 apply），确认块写明「将要发生什么」。
 - 清理先 dry-run 出清单（候选 kind/字节 + `skipped` 的「不会删」+ 回收站占用），apply 再确认一次，成功后**自动重跑 dry-run**。
 
+**第 3 步：房间内嵌进度条**
+
+- **位置**：房间视图**输入框上方那条 dock**（不是 header——避免撑高头部、压住第一条消息）；样式走既有 `--bt-*` 变量。
+- **共享投影**：新增 `src/client/workflow-lines.js` 作为唯一判断——`lineProgress({row, room})` 返回 `{state, tone, passed, total, running, blocked, waiting, queued, position, budget, interrupted, parts}`，`lineStateText` / `lineTone` / 词表 / `visibleSeats` 都在这里；**完整页与进度条都调它**，页面里原来那份本地判断已删除。目的很直接：**条与页不许各说各话**。
+- **只有该画才画**：无 engine / `status === 'created'` / 无 runId → **返回 `null`，不渲染**。原因：拿不到节点、门禁、席位的行，只能凭 row 自己编出一行「运行中 3 个节点」——**那等于凭空造一条线，比不显示更糟**。
+- **降级**：`room.engine` 缺 `progress` / `tasks` / `panel` 任一 → 不抛，只画有的部分。
+- **点击**：`actions.openSettings('workflows', room.id)`，复用现有路由，**不新造导航**。
+- **文案**：无新增文案键，复用已有词条。
+
 **鉴权（有意的取舍）**：`engine-stop` / `engine-clean` 进 remote 本机专用名单（远程调用 `bot/refused`，只能在电脑窗口做）；**`goal-control` 不锁本机**——锁了会一并封掉手机端的暂停 / 停止能力。
 
 **构建纪律**：`client.js` 是**提交进仓库**的构建产物，改 `src/client` 必须 `npm run build`；`test/client-bundle.test.js` 逐字节比对，stale 会在测试里红（并写着 `run npm run build`）。DSH 不给这份 bundle 做 HMR，改完要刷新页面。
