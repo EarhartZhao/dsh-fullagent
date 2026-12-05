@@ -895,8 +895,7 @@ export function install(rt) {
   // The seat is marked at creation (see `openTaskPart`); the dispatch map is only a
   // fallback for a host that did not carry the flag, because a seat's first turn can
   // begin before the engine has recorded it.
-  const isEngineSeat = sessionId => sessionId !== undefined
-    && (rt.taskOwners?.get(sessionId)?.memoryless === true || rt.pipelineTaskOf?.(sessionId) !== undefined)
+  const isEngineSeat = sessionId => rt.isEngineSeat?.(sessionId) === true
 
   function sectionFor(sessionId) {
     if (sessionId === undefined) return ''
@@ -1191,6 +1190,9 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
+      // Second line of defence: a seat is never handed a memory tool, and if one ever
+      // lands in its scope it must refuse rather than read the bot's memory.
+      if (rt.isEngineSeat?.(exec.agent?.id) === true) throw refused('An engine seat cannot use memory tools: its context is the brief and its own files. Report to the agent that dispatched it.')
       const context = writeContext(args, exec)
       if (context.error) throw refused(context.error)
       const text = cleanEntry(args.text)
@@ -1226,6 +1228,9 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
+      // Second line of defence: a seat is never handed a memory tool, and if one ever
+      // lands in its scope it must refuse rather than read the bot's memory.
+      if (rt.isEngineSeat?.(exec.agent?.id) === true) throw refused('An engine seat cannot use memory tools: its context is the brief and its own files. Report to the agent that dispatched it.')
       const context = writeContext(args, exec)
       if (context.error) throw refused(context.error)
       const { topic, error } = topicArg(args.topic)
@@ -1263,6 +1268,9 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
+      // Second line of defence: a seat is never handed a memory tool, and if one ever
+      // lands in its scope it must refuse rather than read the bot's memory.
+      if (rt.isEngineSeat?.(exec.agent?.id) === true) throw refused('An engine seat cannot use memory tools: its context is the brief and its own files. Report to the agent that dispatched it.')
       const caller = callerOf(exec)
       if (caller === undefined) return 'Only Bots on the team keep a memory.'
       const self = caller.bot.id

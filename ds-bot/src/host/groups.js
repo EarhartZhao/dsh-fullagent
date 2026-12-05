@@ -2032,7 +2032,12 @@ export function install(rt) {
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)
-      if (rt.botOf(self) === undefined) return 'Only Bots on the team can read group chats.'
+      // Second line of defence (the first is not scoping this tool onto a seat): reading a
+      // room is reading the conversation of the agent that built the seat, so a seat is
+      // not a team session for this tool even if it ever lands in the seat's scope.
+      if (rt.botOf(self) === undefined || rt.isEngineSeat?.(exec.agent?.id) === true) {
+        return 'Only Bots on the team can read group chats.'
+      }
       const { room, error } = rt.pickRoom(args.group, self)
       if (error) return error
       ensureRoomLog(room)

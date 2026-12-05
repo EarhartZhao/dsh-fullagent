@@ -727,7 +727,11 @@ export function install(rt) {
         if (taskSid !== undefined) {
           if (isActiveTask(task)) {
             chatOwners.set(taskSid, botId)
-            taskOwners.set(taskSid, { botId, taskId: task.id, ...roomMeta })
+            // The seat mark is written at creation and persisted in bot.tasks[]; a rebuild
+            // of the index has to carry it, or a reload quietly turns a seat back into an
+            // ordinary Bot session (the engine's dispatch map is only a fallback, and it
+            // is empty for a run this process has not recovered yet).
+            taskOwners.set(taskSid, { botId, taskId: task.id, ...(task.memoryless === true ? { memoryless: true } : {}), ...roomMeta })
           } else {
             pastOwners.set(taskSid, { botId, ...roomMeta })
           }
@@ -759,6 +763,12 @@ export function install(rt) {
   const selfOf = id => chatOwners.get(id) ?? groupOwners.get(id)?.botId ?? pastOwners.get(id)?.botId
   // A Session where the Bot speaks now, as opposed to an archived segment.
   const isBotSession = id => chatOwners.has(id) || groupOwners.has(id)
+  // A seat the engine dispatched is a sub-agent: its context is the brief and its own
+  // files. The mark is set when the task is created; the dispatch map is the fallback for
+  // a host that did not carry it.
+  const isEngineSeat = id => id !== undefined
+    && (taskOwners.get(id)?.memoryless === true
+      || (typeof rt.pipelineTaskOf === 'function' && rt.pipelineTaskOf(id) !== undefined))
   const groupSessionsOf = botId => Object.values(state.rooms).map(room => room.sessions?.[botId]).filter(Boolean)
   const dropGroupSession = (room, botId) => {
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]
@@ -819,7 +829,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     state, load, save, refresh, readOnly, hasLoaded, retireParts, isRetiring, syncReadOnly, own, onSaved, closeCard,
-    botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession,
+    botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession, isEngineSeat,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners,
     groupSessionsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
