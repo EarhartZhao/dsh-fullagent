@@ -9,7 +9,10 @@ import { test } from 'node:test'
 import { createEngineAdapter } from '../../src/host/engine-adapter.js'
 import { createFakeHost, pipeline, work } from './fake-host.js'
 
-const dialog = pairLimit => ({ pairLimit, rootLimit: 99, hopLimit: 8, taskLimit: 60 })
+// P6:角色之间默认不直接对话（`dialog.peerToPeer` 缺省 false）。这一组用例钉的是
+// 「显式开启后」的能力，所以每份定义都显式写上 peerToPeer: true；默认关闭的行为
+// 在 peer-default.test.js 里单独钉。
+const dialog = pairLimit => ({ pairLimit, rootLimit: 99, hopLimit: 8, taskLimit: 60, peerToPeer: true })
 
 async function started(t, { pairLimit = 20 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'm4-peer-'))
