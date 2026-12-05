@@ -423,6 +423,14 @@ export function engineInventory(rt) {
         bytes += size
         continue
       }
+      // An engine directory that never started a run (a room whose engine was opened and
+      // never used) holds nothing worth keeping; call it empty rather than an orphan, so
+      // the report says what it is.
+      if (isOwn && snapshot.status === 'created') {
+        cleanable.push({ ...record, kind: 'empty' })
+        bytes += size
+        continue
+      }
       cleanable.push({ ...record, kind: 'orphan' })
       bytes += size
     }
