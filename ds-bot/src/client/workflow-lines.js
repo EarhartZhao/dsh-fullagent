@@ -33,6 +33,10 @@ export const lineTone = row => (row?.queued === true ? 'warn' : (TONE[row?.statu
 // person stopped. A run that never started a task is not a line yet and answers null.
 export function lineProgress({ row, room } = {}) {
   const engine = room?.engine
+  // A row without its room's engine view cannot be drawn: it has no nodes, gates or
+  // seats, so anything shown would be numbers the view does not have. Both arrive in the
+  // same answer; a row on its own is an inconsistency, not a line.
+  if (engine === undefined) return null
   const status = text(row?.status) || text(engine?.status)
   const runId = text(row?.runId) || text(engine?.runId)
   if (status === '' || status === 'created' || runId === '') return null

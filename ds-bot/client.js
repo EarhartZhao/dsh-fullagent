@@ -39942,6 +39942,7 @@ function lineStateText(row) {
 var lineTone = (row) => row?.queued === true ? "warn" : TONE[row?.status] ?? null;
 function lineProgress({ row, room: room2 } = {}) {
   const engine = room2?.engine;
+  if (engine === void 0) return null;
   const status = text(row?.status) || text(engine?.status);
   const runId = text(row?.runId) || text(engine?.runId);
   if (status === "" || status === "created" || runId === "") return null;
