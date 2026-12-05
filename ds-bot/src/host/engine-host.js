@@ -726,5 +726,10 @@ export function install(rt, options = {}) {
     if (room?.engine !== undefined) delete room.engine
   }
 
-  Object.assign(rt, { engines: rt.engines, openEngine, pipelineEngineOf, pipelineTaskOf, engineRuns, recoverEngines, closeEngine })
+  Object.assign(rt, {
+    engines: rt.engines, openEngine, pipelineEngineOf, pipelineTaskOf, engineRuns, recoverEngines, closeEngine,
+    // The ops tools call these through `rt` (the overview asks `rt.engineInventory`), so
+    // they must be here and not only exported: one host, one place to look for them.
+    engineInventory, stopEngineLine, cleanEngineRuns,
+  })
 }
