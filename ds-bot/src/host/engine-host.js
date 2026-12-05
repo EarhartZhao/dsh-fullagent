@@ -648,6 +648,9 @@ export function install(rt, options = {}) {
       // 0 would turn the automatic recovery off in every real host.
       ...(options.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: options.stallTimeoutMs }),
       ...(options.stallScanMs === undefined ? {} : { stallScanMs: options.stallScanMs }),
+      // The adapter's default (200) bounds a runaway turn; 0 would turn that guard off,
+      // so only an explicit positive number replaces it.
+      ...(options.turnStepLimit === undefined ? {} : { turnStepLimit: options.turnStepLimit }),
     })
     // The counter is memory, the journals are not: a node recorded as running in a run
     // that this process opens takes its slot back before anything new is admitted.

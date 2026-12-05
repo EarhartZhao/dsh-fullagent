@@ -273,6 +273,9 @@ export function createEngineAdapter({
   // turn runs is treated as hung: the host will never settle it. 0 turns the scan off.
   stallTimeoutMs = 10 * 60 * 1000,
   stallScanMs = 60 * 1000,
+  // A seat that keeps taking steps in one turn without settling is stopped: 200 steps is
+  // far beyond any real node (a 20 KB review took 37) and still bounds a runaway turn.
+  turnStepLimit = 200,
   setTimer,
   clearTimer,
 } = {}) {
@@ -1066,6 +1069,11 @@ export function createEngineAdapter({
         clearStall(mapping.nodeId)
         continue
       }
+      // A seat still out is something to watch even while its turn runs: the timer has to
+      // exist BEFORE the turn ends, or a turn that ends without reporting leaves nothing
+      // to wake this scan and the node waits for ever. This was the hole a real run fell
+      // through: one seat, no sibling to report, 83 minutes of silence with no scan.
+      watching = true
       if (turnInFlight(mapping.sessionId)) {
         clearStall(mapping.nodeId)
         continue
@@ -1085,7 +1093,6 @@ export function createEngineAdapter({
       const children = Object.values(state.tasks)
         .filter(child => child.parentTaskId === taskId && ['queued', 'working', 'lost'].includes(child.status))
       if (children.length > 0) continue
-      watching = true
       const lastEvent = Math.max(mapping.lastEventAt ?? 0, mapping.at ?? 0, task.updatedAt ?? 0)
       // The cheap half first: a task that reported an event recently cannot be hung, so
       // the directory walk only runs for the ones that are already silent.
@@ -1130,6 +1137,51 @@ export function createEngineAdapter({
       if (await recoverStalled(candidate)) progressed = true
     }
     return progressed
+  }
+
+  // A turn that keeps taking steps without settling is stopped, not left to burn the
+  // run's budget: the node goes blocked with a reason a person can act on (retry), the
+  // panel shows it under the stalls, and the log names the seat and the step count.
+  async function turnGuardDue() {
+    if (!(turnStepLimit > 0)) return false
+    if (!active) return false
+    if (journal.state().status !== 'running') return false
+    const state = journal.state()
+    for (const [taskId, mapping] of dispatched) {
+      const entry = turnSteps.get(mapping.sessionId)
+      if (entry === undefined || entry.steps < turnStepLimit) continue
+      const task = state.tasks[taskId]
+      const node = task === undefined ? undefined : state.nodes?.[task.nodeId]
+      if (task === undefined || node === undefined || node.status !== 'active' || !RUNNING_TASK.has(task.status)) {
+        turnSteps.delete(mapping.sessionId)
+        continue
+      }
+      const reason = `turn step limit ${turnStepLimit} reached: ${entry.steps} steps in turn ${entry.turn}`
+      // The report lands before the seat is stopped: a late task event then finds the
+      // task already done instead of recording a second, vaguer block.
+      const produced = commit((snapshot) => core.report(snapshot, {
+        nodeId: node.id,
+        taskId,
+        kind: 'blocked',
+        blockedReason: 'turn-step-limit',
+        reason,
+        evidence: {
+          limit: turnStepLimit,
+          steps: entry.steps,
+          turn: entry.turn,
+          sessionId: mapping.sessionId,
+          task: mapping.rtTaskId,
+        },
+        at: now(),
+      }))
+      await runEffects(produced)
+      turnSteps.delete(mapping.sessionId)
+      log(`seat ${mapping.sessionId} (${taskId}, node ${node.id}) stopped at the turn step limit: ${entry.steps} steps in turn ${entry.turn}, limit ${turnStepLimit}`)
+      notifyUser(`节点 ${node.id} 的席位一个回合跑了 ${entry.steps} 步（上限 ${turnStepLimit}），已中止；节点转 blocked，可用 retry 接手。`)
+      await stopHostTask(mapping, `turn step limit ${turnStepLimit} reached`)
+      return true
+    }
+    return false
   }
 
   async function recoverStalled({ taskId, mapping, idleMs, liveJobs = 0 }) {
@@ -1585,6 +1637,7 @@ export function createEngineAdapter({
     const state = journal.state()
     if (state.status !== 'running') return progress
     if (await retryDue()) return true
+    if (await turnGuardDue()) return true
     if (await stallDue()) return true
     const reopened = core.verifyBindings(state)
     if (reopened.length > 0) {
@@ -1721,10 +1774,26 @@ export function createEngineAdapter({
   // for the room panel — never the transcript, which would drown the room it is shown in.
   const said = new Map()
   const heard = new Map()
+  // Per seat, the steps of the turn it is in. The guard reads this; a new turn starts at
+  // zero, so a retried node gets its own budget.
+  const turnSteps = new Map()
   const saidOf = sessionId => {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     return said.get(sessionId)
   }
+  function recordStep(sessionId, event) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (!budgetSeats.has(sessionId)) return
+    if (event?.type !== 'step/start') return
+    const turn = event?.data?.turn
+    const entry = turnSteps.get(sessionId)
+    if (entry === undefined || entry.turn !== turn) turnSteps.set(sessionId, { turn, steps: 1, at: now() })
+    else {
+      entry.steps += 1
+      entry.at = now()
+    }
+  }
+
   function recordSaid(sessionId, event) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     // Only this run's own seats: the listener sees every session in the host, and the room
@@ -1761,6 +1830,11 @@ export function createEngineAdapter({
         recordSaid(session?.id, event)
       } catch (error) {
         log(`last-said caption failed on ${String(event?.type ?? 'an event')}: ${error?.message ?? error}`)
+      }
+      try {
+        recordStep(session?.id, event)
+      } catch (error) {
+        log(`turn step count failed on ${String(event?.type ?? 'an event')}: ${error?.message ?? error}`)
       }
     })
     : undefined

@@ -39932,7 +39932,7 @@ var list = (value) => Array.isArray(value) ? value : [];
 var count = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;
 var LINE_STATUS = { created: "Created", running: "Running", paused: "Paused", completed: "Completed", failed: "Failed" };
 var NODE_STATUS = { created: "Created", pending: "Pending", active: "Active", passed: "Passed", blocked: "Blocked", stale: "Stale", changes_requested: "Changes requested" };
-var SEAT_STATUS = { queued: "Queued", working: "Active", blocked: "Blocked", reported: "Completed", failed: "Failed", handback: "Finished", lost: "Failed" };
+var SEAT_STATUS = { queued: "Queued", working: "Active", blocked: "Blocked", reported: "Completed", done: "Completed", failed: "Failed", handback: "Finished", lost: "Failed" };
 var DIR_KIND = { finished: "Finished", empty: "Empty", orphan: "Orphan", live: "Live", unreadable: "Unreadable" };
 var TONE = { running: "ok", completed: "ok", passed: "ok", active: "ok", failed: "bad", blocked: "bad", paused: "warn", queued: "warn", changes_requested: "warn", stale: "warn", live: "warn", unreadable: "bad" };
 var wordOf = (table, key) => Object.hasOwn(table, key) ? t(table[key]) : text(key) || "—";
@@ -39980,6 +39980,20 @@ function lineProgress({ row, room: room2 } = {}) {
     parts
   };
 }
+function seatStateText(seat) {
+  const reason = text(seat?.blockedReason);
+  const status = text(seat?.status);
+  if (reason === "quota") return t("Queued");
+  if (status === "queued" || status === "working") return t("Active");
+  return wordOf(SEAT_STATUS, status);
+}
+var seatTone = (seat) => {
+  const reason = text(seat?.blockedReason);
+  const status = text(seat?.status);
+  if (reason === "quota") return "warn";
+  if (status === "queued" || status === "working") return "ok";
+  return TONE[status] ?? null;
+};
 var visibleSeats = (engine) => list(engine?.tasks).filter((seat) => seat !== null && typeof seat === "object").filter((seat) => text(seat.lastText) !== "" || ["queued", "working", "blocked"].includes(text(seat.status)));
 
 // src/client/workflow-page.js
@@ -40150,7 +40164,7 @@ function SeatRow({ seat, pending, onAsk, onCancel, onConfirm, busy }) {
       "span",
       { className: "bt-wf-seat-head" },
       (0, import_react49.createElement)("span", { className: "bt-wf-code" }, text2(seat?.nodeId) || taskId || "—"),
-      chip(seat?.blockedReason ? "warn" : TONE[seat?.status] ?? null, wordOf(SEAT_STATUS, seat?.status)),
+      chip(seatTone(seat), seatStateText(seat)),
       running ? actionButton("interrupt", t("Interrupt"), () => onAsk("interrupt", taskId), { busy }) : null
     ),
     (0, import_react49.createElement)("span", { className: "bt-wf-seat-text", title: text2(seat?.lastText) || void 0 }, said || "—"),

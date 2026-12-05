@@ -13,7 +13,7 @@ const count = value => (typeof value === 'number' && Number.isFinite(value) ? va
 // The words the rest of the interface already uses for these states.
 export const LINE_STATUS = { created: 'Created', running: 'Running', paused: 'Paused', completed: 'Completed', failed: 'Failed' }
 export const NODE_STATUS = { created: 'Created', pending: 'Pending', active: 'Active', passed: 'Passed', blocked: 'Blocked', stale: 'Stale', changes_requested: 'Changes requested' }
-export const SEAT_STATUS = { queued: 'Queued', working: 'Active', blocked: 'Blocked', reported: 'Completed', failed: 'Failed', handback: 'Finished', lost: 'Failed' }
+export const SEAT_STATUS = { queued: 'Queued', working: 'Active', blocked: 'Blocked', reported: 'Completed', done: 'Completed', failed: 'Failed', handback: 'Finished', lost: 'Failed' }
 export const DIR_KIND = { finished: 'Finished', empty: 'Empty', orphan: 'Orphan', live: 'Live', unreadable: 'Unreadable' }
 export const TONE = { running: 'ok', completed: 'ok', passed: 'ok', active: 'ok', failed: 'bad', blocked: 'bad', paused: 'warn', queued: 'warn', changes_requested: 'warn', stale: 'warn', live: 'warn', unreadable: 'bad' }
 export const wordOf = (table, key) => (Object.hasOwn(table, key) ? t(table[key]) : text(key) || '—')
@@ -76,6 +76,26 @@ export function lineProgress({ row, room } = {}) {
     interrupted,
     parts,
   }
+}
+
+// A seat's state as a person reads it. The journal's `queued` means "spawned and not
+// reported yet" — a seat that works — while the only waiting signal is a seat that asked
+// for a host slot and did not get one (`blockedReason === 'quota'`). Reading `status`
+// alone painted a working seat as "queued"; the two views share this one rule now.
+export function seatStateText(seat) {
+  const reason = text(seat?.blockedReason)
+  const status = text(seat?.status)
+  if (reason === 'quota') return t('Queued')
+  if (status === 'queued' || status === 'working') return t('Active')
+  return wordOf(SEAT_STATUS, status)
+}
+
+export const seatTone = (seat) => {
+  const reason = text(seat?.blockedReason)
+  const status = text(seat?.status)
+  if (reason === 'quota') return 'warn'
+  if (status === 'queued' || status === 'working') return 'ok'
+  return TONE[status] ?? null
 }
 
 // The seats of a line, newest first? No: the host orders them; the views keep that order

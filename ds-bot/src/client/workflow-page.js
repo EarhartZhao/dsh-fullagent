@@ -9,7 +9,7 @@
 // that is not drawn is a hint, not a permission.
 import { createElement as h, useState } from 'react'
 import { t } from './i18n.js'
-import { DIR_KIND, NODE_STATUS, SEAT_STATUS, TONE, lineProgress, lineStateText, lineTone, visibleSeats, wordOf } from './workflow-lines.js'
+import { DIR_KIND, NODE_STATUS, TONE, lineProgress, lineStateText, lineTone, seatStateText, seatTone, visibleSeats, wordOf } from './workflow-lines.js'
 
 const text = value => (typeof value === 'string' ? value : value === null || value === undefined ? '' : String(value))
 const list = value => (Array.isArray(value) ? value : [])
@@ -160,7 +160,7 @@ function SeatRow({ seat, pending, onAsk, onCancel, onConfirm, busy }) {
   return h('div', { className: 'bt-wf-seat' },
     h('span', { className: 'bt-wf-seat-head' },
       h('span', { className: 'bt-wf-code' }, text(seat?.nodeId) || taskId || '—'),
-      chip(seat?.blockedReason ? 'warn' : TONE[seat?.status] ?? null, wordOf(SEAT_STATUS, seat?.status)),
+      chip(seatTone(seat), seatStateText(seat)),
       running ? actionButton('interrupt', t('Interrupt'), () => onAsk('interrupt', taskId), { busy }) : null),
     h('span', { className: 'bt-wf-seat-text', title: text(seat?.lastText) || undefined }, said || '—'),
     asking

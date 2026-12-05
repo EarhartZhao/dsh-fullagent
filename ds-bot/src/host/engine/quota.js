@@ -10,6 +10,9 @@ export const BLOCKED_REASONS = Object.freeze([
   'blocked_external',
   'quota',
   'stalled',
+  // A seat that kept taking steps in one turn without settling. It reads as "no
+  // progress" to a person, so it sits with the stalls until someone retries it.
+  'turn-step-limit',
   'running',
 ])
 
@@ -22,6 +25,7 @@ export const BLOCKED_GROUPS = Object.freeze({
   upstream: 'upstream',
   quota: 'quota',
   stalled: 'stalled',
+  'turn-step-limit': 'stalled',
   running: 'running',
 })
 
