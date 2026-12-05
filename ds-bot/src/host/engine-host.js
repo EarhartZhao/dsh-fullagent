@@ -202,6 +202,10 @@ export function validateEngineStart(room, body = {}) {
 // NaN, 0, negative) is not a cap at all and falls back to the machine's own ceiling, so a
 // typo can never turn the host into one that runs nothing.
 export const HOST_RUNNING_ENV = 'DSH_BOT_ENGINE_RUNNING'
+// The turn watch's two thresholds, in milliseconds. Operators may shorten them (a test
+// host wants the warning in a minute); an unset or non-positive value keeps the default.
+export const TURN_WARN_ENV = 'DSH_BOT_ENGINE_TURN_WARN_MS'
+export const TURN_LIMIT_ENV = 'DSH_BOT_ENGINE_TURN_LIMIT_MS'
 
 function positiveInteger(value) {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
@@ -621,6 +625,10 @@ export function install(rt, options = {}) {
   // startTask's "stay inside the group folder" check, and the DoD scripts that walk
   // up from a node directory find run.json.
   const runDirOf = room => runDirOfRoom(rt, room)
+  // Captured here, not per run: the watch belongs to the host's configuration, and the
+  // adapter only sees the numbers.
+  const turnWatchWarnMs = positiveInteger(options.turnWatchWarnMs) ?? positiveInteger(Number(process.env[TURN_WARN_ENV]))
+  const turnWatchLimitMs = positiveInteger(options.turnWatchLimitMs) ?? positiveInteger(Number(process.env[TURN_LIMIT_ENV]))
 
   // Creates or returns the room's adapter. `pipeline` is the parsed definition the
   // caller already has; it is only needed to start a run, not to recover one.
@@ -651,6 +659,8 @@ export function install(rt, options = {}) {
       // The adapter's default (200) bounds a runaway turn; 0 would turn that guard off,
       // so only an explicit positive number replaces it.
       ...(options.turnStepLimit === undefined ? {} : { turnStepLimit: options.turnStepLimit }),
+      ...(turnWatchWarnMs === undefined ? {} : { turnWatchWarnMs }),
+      ...(turnWatchLimitMs === undefined ? {} : { turnWatchLimitMs }),
     })
     // The counter is memory, the journals are not: a node recorded as running in a run
     // that this process opens takes its slot back before anything new is admitted.

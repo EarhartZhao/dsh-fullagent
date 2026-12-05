@@ -276,6 +276,12 @@ export function createEngineAdapter({
   // A seat that keeps taking steps in one turn without settling is stopped: 200 steps is
   // far beyond any real node (a 20 KB review took 37) and still bounds a runaway turn.
   turnStepLimit = 200,
+  // The turn watch: a turn that writes nothing for long is first called out, then ended.
+  // A real 49-minute turn (44 steps, 61 tool calls, zero files, 88K tokens) showed why a
+  // low step cap cannot be the answer — normal reviews take 37 steps and a heavy node 70
+  // minutes — so silence is measured by the node directory, not by step count.
+  turnWatchWarnMs = 30 * 60 * 1000,
+  turnWatchLimitMs = 90 * 60 * 1000,
   setTimer,
   clearTimer,
 } = {}) {
@@ -1139,47 +1145,91 @@ export function createEngineAdapter({
     return progressed
   }
 
-  // A turn that keeps taking steps without settling is stopped, not left to burn the
-  // run's budget: the node goes blocked with a reason a person can act on (retry), the
-  // panel shows it under the stalls, and the log names the seat and the step count.
+  // The turn watch. A turn that keeps taking steps is stopped, and one that writes nothing
+  // is called out first: the node goes blocked with a reason a person can act on (retry),
+  // the panel shows it under the stalls, and every line names the seat and the step count.
+  // Silence is measured by the node directory's last change, not by step count: a real
+  // 49-minute turn took only 44 steps (61 tool calls) and wrote nothing, while a normal
+  // review takes 37 steps — a low step cap would kill the review and miss the runaway.
+  function dirLastChange(entry, mapping) {
+    const dir = entry.dir ?? mapping.workDir
+    if (entry.dir === undefined) entry.dir = dir
+    return dir === undefined ? 0 : latestChangeUnder(dir)
+  }
+
+  async function stopSeatTurn(taskId, mapping, task, node, { code, reason, evidence, notice }) {
+    // The report lands before the seat is stopped: a late task event then finds the task
+    // already done instead of recording a second, vaguer block.
+    const produced = commit((snapshot) => core.report(snapshot, {
+      nodeId: node.id,
+      taskId,
+      kind: 'blocked',
+      blockedReason: code,
+      reason,
+      evidence: { ...evidence, sessionId: mapping.sessionId, task: mapping.rtTaskId },
+      at: now(),
+    }))
+    await runEffects(produced)
+    turnSteps.delete(mapping.sessionId)
+    log(`seat ${mapping.sessionId} (${taskId}, node ${node.id}) stopped: ${reason}`)
+    notifyUser(notice)
+    await stopHostTask(mapping, reason)
+  }
+
   async function turnGuardDue() {
-    if (!(turnStepLimit > 0)) return false
+    if (!(turnStepLimit > 0) && !(turnWatchWarnMs > 0) && !(turnWatchLimitMs > 0)) return false
     if (!active) return false
     if (journal.state().status !== 'running') return false
     const state = journal.state()
     for (const [taskId, mapping] of dispatched) {
       const entry = turnSteps.get(mapping.sessionId)
-      if (entry === undefined || entry.steps < turnStepLimit) continue
+      if (entry === undefined) continue
       const task = state.tasks[taskId]
       const node = task === undefined ? undefined : state.nodes?.[task.nodeId]
       if (task === undefined || node === undefined || node.status !== 'active' || !RUNNING_TASK.has(task.status)) {
         turnSteps.delete(mapping.sessionId)
         continue
       }
-      const reason = `turn step limit ${turnStepLimit} reached: ${entry.steps} steps in turn ${entry.turn}`
-      // The report lands before the seat is stopped: a late task event then finds the
-      // task already done instead of recording a second, vaguer block.
-      const produced = commit((snapshot) => core.report(snapshot, {
-        nodeId: node.id,
-        taskId,
-        kind: 'blocked',
-        blockedReason: 'turn-step-limit',
-        reason,
-        evidence: {
-          limit: turnStepLimit,
-          steps: entry.steps,
-          turn: entry.turn,
-          sessionId: mapping.sessionId,
-          task: mapping.rtTaskId,
-        },
-        at: now(),
-      }))
-      await runEffects(produced)
-      turnSteps.delete(mapping.sessionId)
-      log(`seat ${mapping.sessionId} (${taskId}, node ${node.id}) stopped at the turn step limit: ${entry.steps} steps in turn ${entry.turn}, limit ${turnStepLimit}`)
-      notifyUser(`节点 ${node.id} 的席位一个回合跑了 ${entry.steps} 步（上限 ${turnStepLimit}），已中止；节点转 blocked，可用 retry 接手。`)
-      await stopHostTask(mapping, `turn step limit ${turnStepLimit} reached`)
-      return true
+      // A file written since the last check is progress: move the clock and let the
+      // warning's once-per-silence marker reset.
+      const latest = dirLastChange(entry, mapping)
+      if (latest > entry.dirAt) {
+        entry.dirAt = latest
+        entry.warned = false
+      }
+      // A node directory that does not exist yet (or was empty at turn start) has no
+      // stamp of its own; without this, `dirAt` stayed 0 and the idle clock read as
+      // 1970 — a real run's first probe hit the limit in its first minute. Measure from
+      // the turn's own start instead.
+      if (entry.dirAt === 0) entry.dirAt = entry.startedAt
+      const at = now()
+      const elapsed = at - entry.startedAt
+      const idle = at - entry.dirAt
+      const minutes = value => Math.max(1, Math.round(value / 60_000))
+      const lastChangeText = entry.dirAt > 0 ? `${minutes(idle)} 分钟前` : '无'
+      if (turnWatchLimitMs > 0 && idle >= turnWatchLimitMs) {
+        await stopSeatTurn(taskId, mapping, task, node, {
+          code: 'turn-time-limit',
+          reason: `turn ran ${minutes(elapsed)} minutes with no new file for ${minutes(idle)} minutes (${entry.steps} steps in turn ${entry.turn})`,
+          evidence: { limitMs: turnWatchLimitMs, elapsedMs: elapsed, idleMs: idle, steps: entry.steps, turn: entry.turn },
+          notice: `节点 ${node.id} 的席位已经 ${minutes(idle)} 分钟没有任何新文件（回合已跑 ${minutes(elapsed)} 分钟，${entry.steps} 步），已中止；节点转 blocked，可用 retry 接手。`,
+        })
+        return true
+      }
+      if (turnWatchWarnMs > 0 && idle >= turnWatchWarnMs && entry.warned !== true) {
+        entry.warned = true
+        log(`turn watch: seat ${mapping.sessionId} (${taskId}, node ${node.id}) has no new file for ${minutes(idle)} min (elapsed ${minutes(elapsed)} min, ${entry.steps} steps, last change ${lastChangeText})`)
+        notifyUser(`节点 ${node.id} 的席位已跑 ${minutes(elapsed)} 分钟，目录自上次变化起 ${minutes(idle)} 分钟没有新文件（最后变化：${lastChangeText}），${entry.steps} 步。可能只是慢，也可能是空转；到 ${minutes(turnWatchLimitMs)} 分钟没有新文件会自动中止。`)
+      }
+      if (turnStepLimit > 0 && entry.steps >= turnStepLimit) {
+        await stopSeatTurn(taskId, mapping, task, node, {
+          code: 'turn-step-limit',
+          reason: `turn step limit ${turnStepLimit} reached: ${entry.steps} steps in turn ${entry.turn}`,
+          evidence: { limit: turnStepLimit, steps: entry.steps, turn: entry.turn },
+          notice: `节点 ${node.id} 的席位一个回合跑了 ${entry.steps} 步（上限 ${turnStepLimit}），已中止；节点转 blocked，可用 retry 接手。`,
+        })
+        return true
+      }
     }
     return false
   }
@@ -1781,16 +1831,29 @@ export function createEngineAdapter({
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     return said.get(sessionId)
   }
+  function seatWorkDirOf(sessionId) {
+    for (const mapping of dispatched.values()) {
+      if (mapping.sessionId === sessionId) return mapping.workDir
+    }
+    return undefined
+  }
+
   function recordStep(sessionId, event) {
     if (typeof sessionId !== 'string' || sessionId === '') return
     if (!budgetSeats.has(sessionId)) return
     if (event?.type !== 'step/start') return
     const turn = event?.data?.turn
+    const at = now()
     const entry = turnSteps.get(sessionId)
-    if (entry === undefined || entry.turn !== turn) turnSteps.set(sessionId, { turn, steps: 1, at: now() })
-    else {
+    if (entry === undefined || entry.turn !== turn) {
+      // A new turn starts a new watch: no warning yet, and the directory's state now is
+      // the baseline a later check compares against.
+      const dir = seatWorkDirOf(sessionId)
+      const latest = dir === undefined ? 0 : latestChangeUnder(dir)
+      turnSteps.set(sessionId, { turn, steps: 1, startedAt: at, at, warned: false, dir, dirAt: latest })
+    } else {
       entry.steps += 1
-      entry.at = now()
+      entry.at = at
     }
   }
 

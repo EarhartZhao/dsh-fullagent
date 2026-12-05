@@ -13,6 +13,8 @@ export const BLOCKED_REASONS = Object.freeze([
   // A seat that kept taking steps in one turn without settling. It reads as "no
   // progress" to a person, so it sits with the stalls until someone retries it.
   'turn-step-limit',
+  // A turn that wrote nothing for longer than the watch allows. Same reading as above.
+  'turn-time-limit',
   'running',
 ])
 
@@ -26,6 +28,7 @@ export const BLOCKED_GROUPS = Object.freeze({
   quota: 'quota',
   stalled: 'stalled',
   'turn-step-limit': 'stalled',
+  'turn-time-limit': 'stalled',
   running: 'running',
 })
 
