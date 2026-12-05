@@ -265,7 +265,9 @@ test('M4: engine_overview 已注册，主 Bot 会话可用，引擎任务会话�
   })
   const tool = env.rt.teamTools.find(def => def.name === 'engine_overview')
   assert.ok(tool !== undefined, 'engine_overview 必须注册成团队工具')
-  assert.deepEqual(tool.parameters.properties, {}, '无参数')
+  // P7 起总览多一个可选的 inventory（只读，报可清理项）；除它之外不许再长参数。
+  assert.deepEqual(Object.keys(tool.parameters.properties ?? {}), ['inventory'], '只允许多出 inventory 这一个可选参数')
+  assert.equal(tool.parameters.properties.inventory.type, 'boolean')
 
   const guard = guardOf(env.ctx)
   assert.equal(guard('engine_overview', 'dm-a'), undefined, '主 Bot 自己的会话可以看总览')
