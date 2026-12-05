@@ -2191,6 +2191,13 @@ export function install(rt) {
     const isLocal = rt.localAgentBadge?.(bot.model ?? bot.appliedModel) !== undefined
     let sessionId
     let forked = false
+    // The fork branch below inherits the parent conversation, which is why the engine
+    // never takes it: every seat it dispatches passes its own node directory, so
+    // `dir !== defaultDir`. It is deliberately kept for a Bot's OWN background task
+    // started in its default folder: that work continues the Bot's own chat and is not a
+    // sub-agent built by someone else, so "no inherited context" does not apply to it.
+    // Do not "fix" this into a fresh session without deciding what a Bot's background
+    // task should remember of the conversation it came from.
     if (!isLocal && dir === defaultDir && typeof ctx.sessionController?.fork === 'function') {
       try {
         const res = await ctx.sessionController.fork({ sessionId: fromSessionId })

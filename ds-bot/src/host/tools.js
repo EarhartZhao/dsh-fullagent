@@ -1162,7 +1162,13 @@ export function install(rt) {
   // its node may read, so the memory tools of the Bot it was built from stay behind. Not
   // registered at all, rather than registered and refused: a tool a model can see but can
   // never use only teaches it to keep trying.
-  const SEAT_HIDDEN_TOOLS = new Set(['bot_remember', 'bot_forget', 'bot_recall'])
+  // A seat that can read the room's chat can pull in the conversation of the Bot that
+  // built it: not injected, but inherited all the same, and the rule is "the brief and
+  // the files, nothing else". `read_own_chat` stays: it reads the seat's own chat.
+  // Verifying this by asking a model "do you have tool X" is worthless — it answers by
+  // imitating the question, not by looking (a probe that named MEMORY.md got a confident
+  // false YES; only making it actually call the tool gave the truth).
+  const SEAT_HIDDEN_TOOLS = new Set(['bot_remember', 'bot_forget', 'bot_recall', 'read_group_chat'])
   const shareBotTools = (agent) => {
     if (agent === undefined) return
     const id = agent.session?.id
