@@ -171,6 +171,11 @@ export function install(rt) {
     // Browser holds (handoffs and takeovers) change without bumping state.revision,
     // so they ride on live() to reconcile unchanged-revision polls.
     browserHolds: rt.browserChannel?.holdSnapshot?.() ?? {},
+    // The host's task lines, one compact row per line. `room.engine` already carries a
+    // line's node-level detail; this adds only what a line has before or outside a room's
+    // own view — its queue place and the main agent that built it. Empty, never absent,
+    // so a window can draw the workflow page against a host without the engine.
+    engineRuns: rt.engineRuns?.().rows ?? [],
   })
   // The live fields' sources are spread across the host with no single change
   // counter, so the serialized answer itself is the detector: a poll whose `live`
