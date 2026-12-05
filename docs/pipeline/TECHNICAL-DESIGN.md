@@ -895,6 +895,33 @@ panel(state, { now }) -> {
 
 发给席位会话的消息被重定向到房间（无房间则到 Bot 自己的 chat），**席位收不到**。已有集成用例钉住「消息真实投递到哪个会话」，防止以后随手改 `ownThreadTarget` 把门打开。
 
+### 11.7 工作流页面（P8）
+
+**位置**：DS Bot 设置页新增一组 `Workflows`（导航从 9 组变 10 组，在 `Team` 之后、`Connect` 之前；单页组，不渲染 anchors）。数据走**现有** `api/bot` 轮询（1.5s；隐藏窗口 10s；`revision` 未变即短路）——**不新增轮询、不做 websocket**。
+
+**数据通道**：`state` 新增 `engineRuns`（= `rt.engineRuns().rows`，空宿主是空数组）；节点级明细本来就在 `room.engine` 里（客户端只剥 `log/seen/paused/sessions/segments/parts`）。
+
+**v1 只读画什么**（自上而下）：
+
+1. 任务线列表：状态、排队位次、`taskLine`、`ownerBot`、预算；
+2. 节点网格：状态色、`blockedReason`、`attempt`、`interrupted`；
+3. 门禁卡：`ask`、`bound`、`selfReview`；
+4. 席位摘要：`lastText`（页面截断 220 字符，全文放 `title`）。
+
+**第 2 步：四个动作**
+
+- 签门禁 / 打断 / 重试走既有 `goal-control`；**停线 / 清理走新增薄端点** `engine-stop` / `engine-clean`——它们只转调 `rt.engineStop` / `rt.engineClean`，**不写第二套逻辑**。
+- **服务端是唯一权威**：客户端只发请求、不做权限判断；拒绝原样显示 `code — message`，只进页内错误条，列表与节点网格仍可用。
+- **签名送界面上的 `bound`**：不缓存、不自己算；打开确认前先 refresh（确认块读的是**最新 roster**，不是打开那一刻的旧数据）。hash 变了服务端 `StaleArtifact` 拒、页面刷新卡片。
+- **危险动作内联两步确认**（签 / 打断 / 停线 / 清理 apply），确认块写明「将要发生什么」。
+- 清理先 dry-run 出清单（候选 kind/字节 + `skipped` 的「不会删」+ 回收站占用），apply 再确认一次，成功后**自动重跑 dry-run**。
+
+**鉴权（有意的取舍）**：`engine-stop` / `engine-clean` 进 remote 本机专用名单（远程调用 `bot/refused`，只能在电脑窗口做）；**`goal-control` 不锁本机**——锁了会一并封掉手机端的暂停 / 停止能力。
+
+**构建纪律**：`client.js` 是**提交进仓库**的构建产物，改 `src/client` 必须 `npm run build`；`test/client-bundle.test.js` 逐字节比对，stale 会在测试里红（并写着 `run npm run build`）。DSH 不给这份 bundle 做 HMR，改完要刷新页面。
+
+**风险**：页面渲染异常被 `PageBoundary` 挡住，只坏那一页；请求失败走既有拒绝与诊断路径，不拖垮主界面。
+
 ---
 
 ## 12. 与 DS-Bot 集成
