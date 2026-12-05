@@ -583,6 +583,26 @@ export function install(rt) {
           const result = await rt.goalControl(roomId, body)
           return result.error !== undefined ? fail(result.error, result.code ?? 'bot/refused') : ok(view())
         }
+        // The two ops actions the workflow page offers. Each is the very host function the
+        // Main Bot's tool calls, so the page has no second execution path; the browser is
+        // the user, so the tool's bot identity check has no counterpart here. remote.js
+        // keeps both names to the computer's own window.
+        case 'engine-stop': {
+          await rt.load()
+          const result = await rt.engineStop?.({ ...body })
+          if (result === undefined) return fail('The engine is not available on this host.', 'bot/refused')
+          if (result.ok === false) return fail(result.message ?? 'The line could not be stopped.', result.code ?? 'bot/refused')
+          return ok(result)
+        }
+        case 'engine-clean': {
+          await rt.load()
+          const result = await rt.engineClean?.({ ...body })
+          if (result === undefined) return fail('The engine is not available on this host.', 'bot/refused')
+          if (result.ok === false) return fail(result.message ?? 'The engine directories could not be cleaned.', result.code ?? 'bot/refused')
+          // A moved finished run closed its adapter, which drops that room's engine view.
+          await rt.save()
+          return ok(result)
+        }
         // Starts a run in this room from a pipeline definition the caller already
         // parsed (YAML stays outside the plugin). The room's goal view takes over.
         case 'engine-start': {

@@ -3,7 +3,9 @@ import { markNoted, noteClientError } from './diagnostics.js'
 
 const ROUTE = 'api/bot'
 // Refusals carry a message meant for the user, who sees it where they acted.
-const REFUSALS = new Set(['bot/refused', 'bot/invalid', 'bot/read-only', 'bot/not-found', 'bot/browser-off'])
+// `IllegalTransition` is the ops actions' way of saying "this line already ended"; it is
+// shown to the person, so it is a refusal and not a client defect.
+const REFUSALS = new Set(['bot/refused', 'bot/invalid', 'bot/read-only', 'bot/not-found', 'bot/browser-off', 'IllegalTransition'])
 
 export const call = async (endpoint, payload, signal) => {
   let response

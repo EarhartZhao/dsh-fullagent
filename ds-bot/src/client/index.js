@@ -593,6 +593,9 @@ export function apply(ctx) {
   }
   const actions = {
     ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded }),
+    // A page that is about to sign a gate reads the team once more first: the hashes it
+    // shows are the ones the signature will cover.
+    refreshTeam: () => pull(),
     // The files a group row names open DSH's own review tab for that turn. The tab reads
     // the changes of the Session the shell shows, so that Session is opened first; the same
     // call then retries until its right column is mounted. This jump is the one place a

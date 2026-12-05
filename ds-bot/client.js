@@ -2116,7 +2116,35 @@ var JA = {
   "No seat has spoken yet.": "まだ実行枠が発言していません。",
   "This line has no node detail yet.": "このラインのノード詳細はまだありません。",
   "See the full workflow": "ワークフロー全体を見る",
-  "Open the workflow page for this group chat.": "このグループチャットのワークフロー全体を開きます。"
+  "Open the workflow page for this group chat.": "このグループチャットのワークフロー全体を開きます。",
+  "Sign": "署名",
+  "Sign this gate": "このゲートに署名",
+  "Signing covers exactly these hashes. If an artifact changes, the signature stops applying.": "署名が対象とするのはこのハッシュだけです。成果物が変わると署名は無効になります。",
+  "Interrupt": "中断",
+  "Interrupt this seat": "この実行枠を中断",
+  "The node becomes waiting for you; the run goes on and Retry can pick it up.": "ノードはあなたの対応待ちになり、run は続きます。再試行で引き継げます。",
+  "Clean up": "クリーンアップ",
+  "Check what can be cleaned": "クリーンアップ対象を確認",
+  "Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.": "削除はしません。各ディレクトリは .trash に移動します。実行中のラインと読み取れないディレクトリはこの一覧に入りません。",
+  "Directories · {count}": "ディレクトリ · {count}",
+  "Trash": "ゴミ箱",
+  "Moved {count} directories into the trash.": "{count} 個のディレクトリをゴミ箱に移動しました。",
+  "Nothing to clean.": "クリーンアップ対象はありません。",
+  "Not deleted": "削除しません",
+  "Move to the trash": "ゴミ箱へ移動",
+  "Move {count} directories ({size}) to the trash?": "{count} 個のディレクトリ（{size}）をゴミ箱へ移動しますか？",
+  "Restore: move a directory back out of .trash.": "復元：ディレクトリを .trash から戻してください。",
+  "Stop this line": "このラインを停止",
+  "The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.": "run は失敗として記録され、実行枠は戻ります。ほかのラインには影響しません。終了したラインはクリーンアップしてください。",
+  "This window cannot send that action.": "このウィンドウからはその操作を送れません。",
+  "Signed {gate}.": "{gate} に署名しました。",
+  "Interrupted {task}.": "{task} を中断しました。",
+  "Stopped: {line} is now {status}.": "停止しました：{line} は現在 {status} です。",
+  "Retried {node}.": "{node} を再試行しました。",
+  "Live": "実行中",
+  "Unreadable": "読み取り不可",
+  "Orphan": "孤立ディレクトリ",
+  "Empty": "空ディレクトリ"
 };
 var HOST_ERRORS_JA = [
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, "メールサーバー $1 に接続できませんでした。サーバーアドレスを確認してください。"],
@@ -4872,7 +4900,35 @@ var KO = {
   "No seat has spoken yet.": "아직 발언한 실행 좌석이 없습니다.",
   "This line has no node detail yet.": "이 라인의 노드 세부 정보가 아직 없습니다.",
   "See the full workflow": "전체 워크플로 보기",
-  "Open the workflow page for this group chat.": "이 그룹 채팅의 전체 워크플로를 엽니다."
+  "Open the workflow page for this group chat.": "이 그룹 채팅의 전체 워크플로를 엽니다.",
+  "Sign": "서명",
+  "Sign this gate": "이 게이트에 서명",
+  "Signing covers exactly these hashes. If an artifact changes, the signature stops applying.": "서명은 위 해시만 대상으로 합니다. 산출물이 바뀌면 서명은 효력을 잃습니다.",
+  "Interrupt": "중단",
+  "Interrupt this seat": "이 실행 좌석 중단",
+  "The node becomes waiting for you; the run goes on and Retry can pick it up.": "노드는 당신의 처리 대기가 되고 run은 계속됩니다. 재시도로 이어받을 수 있습니다.",
+  "Clean up": "정리",
+  "Check what can be cleaned": "정리 가능 항목 확인",
+  "Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.": "삭제하지 않습니다. 각 디렉터리는 .trash로 이동합니다. 실행 중인 라인과 읽을 수 없는 디렉터리는 이 목록에 없습니다.",
+  "Directories · {count}": "디렉터리 · {count}",
+  "Trash": "휴지통",
+  "Moved {count} directories into the trash.": "디렉터리 {count}개를 휴지통으로 옮겼습니다.",
+  "Nothing to clean.": "정리할 디렉터리가 없습니다.",
+  "Not deleted": "삭제 안 함",
+  "Move to the trash": "휴지통으로 이동",
+  "Move {count} directories ({size}) to the trash?": "디렉터리 {count}개({size})를 휴지통으로 옮길까요?",
+  "Restore: move a directory back out of .trash.": "복원: 디렉터리를 .trash 밖으로 옮기세요.",
+  "Stop this line": "이 라인 중지",
+  "The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.": "run은 실패로 기록되고 실행 좌석은 반환됩니다. 다른 라인은 영향을 받지 않습니다. 종료된 라인은 정리를 사용하세요.",
+  "This window cannot send that action.": "이 창에서는 해당 작업을 보낼 수 없습니다.",
+  "Signed {gate}.": "{gate}에 서명했습니다.",
+  "Interrupted {task}.": "{task}을(를) 중단했습니다.",
+  "Stopped: {line} is now {status}.": "중지됨: {line}은(는) 현재 {status}입니다.",
+  "Retried {node}.": "{node}을(를) 재시도했습니다.",
+  "Live": "실행 중",
+  "Unreadable": "읽을 수 없음",
+  "Orphan": "고아 디렉터리",
+  "Empty": "빈 디렉터리"
 };
 var HOST_ERRORS_KO = [
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, "메일 서버 $1에 연결할 수 없습니다. 서버 주소를 확인하세요."],
@@ -7629,7 +7685,35 @@ var ES = {
   "No seat has spoken yet.": "Ningún puesto ha hablado todavía.",
   "This line has no node detail yet.": "Esta línea aún no tiene detalle de nodos.",
   "See the full workflow": "Ver el flujo completo",
-  "Open the workflow page for this group chat.": "Abre el flujo de trabajo completo de este grupo."
+  "Open the workflow page for this group chat.": "Abre el flujo de trabajo completo de este grupo.",
+  "Sign": "Firmar",
+  "Sign this gate": "Firmar esta puerta",
+  "Signing covers exactly these hashes. If an artifact changes, the signature stops applying.": "La firma cubre exactamente estos hashes. Si un artefacto cambia, la firma deja de aplicarse.",
+  "Interrupt": "Interrumpir",
+  "Interrupt this seat": "Interrumpir este puesto",
+  "The node becomes waiting for you; the run goes on and Retry can pick it up.": "El nodo pasa a esperarte; la ejecución continúa y Reintentar puede retomarlo.",
+  "Clean up": "Limpieza",
+  "Check what can be cleaned": "Ver qué se puede limpiar",
+  "Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.": "No se borra nada: cada directorio se mueve a .trash. Una línea en marcha y un directorio ilegible nunca están en esta lista.",
+  "Directories · {count}": "Directorios · {count}",
+  "Trash": "Papelera",
+  "Moved {count} directories into the trash.": "Se movieron {count} directorios a la papelera.",
+  "Nothing to clean.": "No hay nada que limpiar.",
+  "Not deleted": "No se borra",
+  "Move to the trash": "Mover a la papelera",
+  "Move {count} directories ({size}) to the trash?": "¿Mover {count} directorios ({size}) a la papelera?",
+  "Restore: move a directory back out of .trash.": "Restaurar: saca el directorio de .trash.",
+  "Stop this line": "Detener esta línea",
+  "The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.": "La ejecución se marca como fallida y sus puestos vuelven. Las demás líneas no se tocan; para una línea terminada, usa la limpieza.",
+  "This window cannot send that action.": "Esta ventana no puede enviar esa acción.",
+  "Signed {gate}.": "Firmada {gate}.",
+  "Interrupted {task}.": "Interrumpida {task}.",
+  "Stopped: {line} is now {status}.": "Detenida: {line} ahora está {status}.",
+  "Retried {node}.": "Reintentado {node}.",
+  "Live": "En marcha",
+  "Unreadable": "Ilegible",
+  "Orphan": "Directorio huérfano",
+  "Empty": "Directorio vacío"
 };
 var HOST_ERRORS_ES = [
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, "No se pudo conectar con el servidor de correo en $1. Comprueba la dirección del servidor."],
@@ -10342,7 +10426,35 @@ var FR = {
   "No seat has spoken yet.": "Aucun siège n'a encore parlé.",
   "This line has no node detail yet.": "Cette ligne n'a pas encore de détail des nœuds.",
   "See the full workflow": "Voir le flux complet",
-  "Open the workflow page for this group chat.": "Ouvre le flux de travail complet de ce groupe."
+  "Open the workflow page for this group chat.": "Ouvre le flux de travail complet de ce groupe.",
+  "Sign": "Signer",
+  "Sign this gate": "Signer cette porte",
+  "Signing covers exactly these hashes. If an artifact changes, the signature stops applying.": "La signature couvre exactement ces empreintes. Si un artefact change, la signature ne s'applique plus.",
+  "Interrupt": "Interrompre",
+  "Interrupt this seat": "Interrompre ce siège",
+  "The node becomes waiting for you; the run goes on and Retry can pick it up.": "Le nœud passe en attente de vous ; l'exécution continue et Réessayer peut le reprendre.",
+  "Clean up": "Nettoyage",
+  "Check what can be cleaned": "Voir ce qui peut être nettoyé",
+  "Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.": "Rien n'est supprimé : chaque dossier est déplacé dans .trash. Une ligne en cours et un dossier illisible ne figurent jamais dans cette liste.",
+  "Directories · {count}": "Dossiers · {count}",
+  "Trash": "Corbeille",
+  "Moved {count} directories into the trash.": "{count} dossiers déplacés dans la corbeille.",
+  "Nothing to clean.": "Rien à nettoyer.",
+  "Not deleted": "Non supprimé",
+  "Move to the trash": "Déplacer dans la corbeille",
+  "Move {count} directories ({size}) to the trash?": "Déplacer {count} dossiers ({size}) dans la corbeille ?",
+  "Restore: move a directory back out of .trash.": "Restaurer : sortez le dossier de .trash.",
+  "Stop this line": "Arrêter cette ligne",
+  "The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.": "L'exécution est marquée comme échouée et ses sièges sont rendus. Les autres lignes ne sont pas touchées ; pour une ligne terminée, utilisez le nettoyage.",
+  "This window cannot send that action.": "Cette fenêtre ne peut pas envoyer cette action.",
+  "Signed {gate}.": "{gate} signée.",
+  "Interrupted {task}.": "{task} interrompue.",
+  "Stopped: {line} is now {status}.": "Arrêtée : {line} est maintenant {status}.",
+  "Retried {node}.": "{node} réessayé.",
+  "Live": "En cours",
+  "Unreadable": "Illisible",
+  "Orphan": "Dossier orphelin",
+  "Empty": "Dossier vide"
 };
 var HOST_ERRORS_FR = [
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, "Impossible de joindre le serveur de messagerie à l’adresse $1. Vérifiez l’adresse du serveur."],
@@ -13098,7 +13210,35 @@ var DE = {
   "No seat has spoken yet.": "Es hat noch kein Platz gesprochen.",
   "This line has no node detail yet.": "Diese Linie hat noch keine Knotendetails.",
   "See the full workflow": "Gesamten Workflow ansehen",
-  "Open the workflow page for this group chat.": "Öffnet den gesamten Workflow dieses Gruppenchats."
+  "Open the workflow page for this group chat.": "Öffnet den gesamten Workflow dieses Gruppenchats.",
+  "Sign": "Signieren",
+  "Sign this gate": "Dieses Gate signieren",
+  "Signing covers exactly these hashes. If an artifact changes, the signature stops applying.": "Die Signatur deckt genau diese Hashes ab. Ändert sich ein Artefakt, gilt die Signatur nicht mehr.",
+  "Interrupt": "Unterbrechen",
+  "Interrupt this seat": "Diesen Platz unterbrechen",
+  "The node becomes waiting for you; the run goes on and Retry can pick it up.": "Der Knoten wartet dann auf dich; der Lauf geht weiter und Wiederholen kann ihn übernehmen.",
+  "Clean up": "Aufräumen",
+  "Check what can be cleaned": "Prüfen, was aufgeräumt werden kann",
+  "Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.": "Nichts wird gelöscht: Jedes Verzeichnis wandert nach .trash. Ein laufender Strang und ein unlesbares Verzeichnis stehen nie in dieser Liste.",
+  "Directories · {count}": "Verzeichnisse · {count}",
+  "Trash": "Papierkorb",
+  "Moved {count} directories into the trash.": "{count} Verzeichnisse in den Papierkorb verschoben.",
+  "Nothing to clean.": "Nichts aufzuräumen.",
+  "Not deleted": "Wird nicht gelöscht",
+  "Move to the trash": "In den Papierkorb",
+  "Move {count} directories ({size}) to the trash?": "{count} Verzeichnisse ({size}) in den Papierkorb verschieben?",
+  "Restore: move a directory back out of .trash.": "Wiederherstellen: Verzeichnis aus .trash zurückholen.",
+  "Stop this line": "Diesen Strang stoppen",
+  "The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.": "Der Lauf wird als fehlgeschlagen markiert und seine Plätze gehen zurück. Andere Stränge bleiben unberührt; für einen beendeten Strang nimm das Aufräumen.",
+  "This window cannot send that action.": "Dieses Fenster kann diese Aktion nicht senden.",
+  "Signed {gate}.": "{gate} signiert.",
+  "Interrupted {task}.": "{task} unterbrochen.",
+  "Stopped: {line} is now {status}.": "Gestoppt: {line} ist jetzt {status}.",
+  "Retried {node}.": "{node} wiederholt.",
+  "Live": "Läuft",
+  "Unreadable": "Nicht lesbar",
+  "Orphan": "Verwaistes Verzeichnis",
+  "Empty": "Leeres Verzeichnis"
 };
 var HOST_ERRORS_DE = [
   [/^Could not reach the mail server at (.+)\. Check the server address\.$/, "Mailserver unter $1 nicht erreichbar. Bitte prüfe die Serveradresse."],
@@ -15940,7 +16080,35 @@ var HOST_ZH = {
   "No seat has spoken yet.": "还没有席位开口。",
   "This line has no node detail yet.": "这条线还没有节点明细。",
   "See the full workflow": "看完整工作流",
-  "Open the workflow page for this group chat.": "打开这个群聊的完整工作流。"
+  "Open the workflow page for this group chat.": "打开这个群聊的完整工作流。",
+  "Sign": "签名",
+  "Sign this gate": "签这个门禁",
+  "Signing covers exactly these hashes. If an artifact changes, the signature stops applying.": "签字只覆盖这些 hash；工件一变，签字就失效。",
+  "Interrupt": "打断",
+  "Interrupt this seat": "打断这个席位",
+  "The node becomes waiting for you; the run goes on and Retry can pick it up.": "节点会变成等你处理；run 继续，可用重试接手。",
+  "Clean up": "清理",
+  "Check what can be cleaned": "检查可清理项",
+  "Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.": "不会删除：每个目录移进 .trash。在跑的线和读不出来的目录永远不会出现在这个名单里。",
+  "Directories · {count}": "目录 · {count}",
+  "Trash": "回收站",
+  "Moved {count} directories into the trash.": "已把 {count} 个目录移进回收站。",
+  "Nothing to clean.": "没有可清理的目录。",
+  "Not deleted": "不会删",
+  "Move to the trash": "移入回收站",
+  "Move {count} directories ({size}) to the trash?": "把 {count} 个目录（{size}）移进回收站？",
+  "Restore: move a directory back out of .trash.": "恢复：把目录移出 .trash。",
+  "Stop this line": "停掉这条线",
+  "The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.": "run 会标成失败、席位归还；其它线不受影响；已结束的线请用清理。",
+  "This window cannot send that action.": "这个窗口发不了这个操作。",
+  "Signed {gate}.": "已签 {gate}。",
+  "Interrupted {task}.": "已打断 {task}。",
+  "Stopped: {line} is now {status}.": "已停：{line} 现在是 {status}。",
+  "Retried {node}.": "已重试 {node}。",
+  "Live": "在跑",
+  "Unreadable": "读不出来",
+  "Orphan": "孤儿目录",
+  "Empty": "空目录"
 };
 Object.assign(ZH, HOST_ZH);
 var ZH_TW = convertDict(ZH);
@@ -16199,7 +16367,7 @@ ${REST_NOTE}`);
 
 // src/client/api.js
 var ROUTE = "api/bot";
-var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/browser-off"]);
+var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/browser-off", "IllegalTransition"]);
 var call = async (endpoint, payload, signal) => {
   let response;
   try {
@@ -16684,6 +16852,13 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     stopRoomWork: (roomId) => after(call2("stop-room-work", { roomId })),
     goalDraft: (roomId, text2) => after(call2("goal-draft", { roomId, text: text2 })),
     goalControl: (roomId, goalId, action, stopWork) => after(call2("goal-control", { roomId, goalId, action, ...stopWork ? { stopWork: true } : {} })),
+    // The workflow page's actions. Each one only sends the request: the host decides, and
+    // a refusal comes back unchanged for the page to show.
+    gateSign: (roomId, gateId, bound2) => after(call2("goal-control", { roomId, gateId, action: "sign", bound: bound2 })),
+    interruptSeat: (roomId, taskId) => after(call2("goal-control", { roomId, taskId, action: "interrupt" })),
+    retryNode: (roomId, nodeId) => after(call2("goal-control", { roomId, nodeId, action: "retry" })),
+    engineStopLine: (input) => after(call2("engine-stop", input)),
+    engineClean: (input) => after(call2("engine-clean", input)),
     // The group task board: the user's note is kept on the task and posted to the
     // group as a user message that calls its owner; cancelling is the panel's own.
     taskNote: (roomId, id, text2) => after(call2("task-note", { roomId, id, text: text2 })),
@@ -39760,11 +39935,20 @@ var oneLine = (value, limit = 220) => {
   const line = text(value).replace(/\s+/g, " ").trim();
   return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
 };
+var bytesOf = (value) => {
+  const size = count(value);
+  if (size === null) return "—";
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+};
+var shortHash = (value) => text(value).slice(0, 12) || "—";
 var LINE_STATUS = { created: "Created", running: "Running", paused: "Paused", completed: "Completed", failed: "Failed" };
 var NODE_STATUS = { created: "Created", pending: "Pending", active: "Active", passed: "Passed", blocked: "Blocked", stale: "Stale", changes_requested: "Changes requested" };
 var SEAT_STATUS = { queued: "Queued", working: "Active", blocked: "Blocked", reported: "Completed", failed: "Failed", handback: "Finished", lost: "Failed" };
-var TONE = { running: "ok", completed: "ok", passed: "ok", active: "ok", failed: "bad", blocked: "bad", paused: "warn", queued: "warn", changes_requested: "warn", stale: "warn" };
-var wordOf = (table, key) => Object.hasOwn(table, key) ? t(table[key]) : text(key);
+var DIR_KIND = { finished: "Finished", empty: "Empty", orphan: "Orphan", live: "Live", unreadable: "Unreadable" };
+var TONE = { running: "ok", completed: "ok", passed: "ok", active: "ok", failed: "bad", blocked: "bad", paused: "warn", queued: "warn", changes_requested: "warn", stale: "warn", live: "warn", unreadable: "bad" };
+var wordOf = (table, key) => Object.hasOwn(table, key) ? t(table[key]) : text(key) || "—";
 var chip = (tone, body) => (0, import_react49.createElement)("span", { className: "bt-wf-chip", "data-tone": tone ?? void 0 }, body);
 var meta = (label, value) => (0, import_react49.createElement)(
   "span",
@@ -39772,6 +39956,11 @@ var meta = (label, value) => (0, import_react49.createElement)(
   (0, import_react49.createElement)("span", { className: "bt-wf-meta-k" }, label),
   (0, import_react49.createElement)("span", { className: "bt-wf-meta-v" }, value)
 );
+var boundOf = (gate) => list(gate?.bound).map((item) => ({ path: text(item?.path), sha256: text(item?.sha256) })).filter((item) => item.path !== "" && item.sha256 !== "");
+var refusalOf = (error) => ({
+  code: text(error?.code) || "bot/error",
+  message: text(error?.message) || text(error)
+});
 function PlainSection({ title, children }) {
   return (0, import_react49.createElement)(
     "section",
@@ -39780,7 +39969,20 @@ function PlainSection({ title, children }) {
     (0, import_react49.createElement)("div", { className: "bt-set-card" }, children)
   );
 }
-var lineState = (row) => row?.queued === true ? t("Queued · #{n}", { n: count(row?.queuePosition) ?? "?" }) : wordOf(LINE_STATUS, row?.status);
+var actionButton = (name, label, onClick, { busy = false, tone = null } = {}) => (0, import_react49.createElement)("button", {
+  key: name,
+  type: "button",
+  className: `bt-soft bt-soft-sm bt-wf-act${tone === "danger" ? " bt-wf-danger" : ""}`,
+  "data-action": name,
+  disabled: busy,
+  onClick
+}, label);
+var confirmActions = (onCancel, onConfirm, confirmLabel, busy) => (0, import_react49.createElement)(
+  "div",
+  { className: "bt-wf-confirm-actions" },
+  (0, import_react49.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: onCancel, disabled: busy }, t("Cancel")),
+  (0, import_react49.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", "data-action": "confirm", disabled: busy, onClick: onConfirm }, confirmLabel)
+);
 function LineButton({ row, room: room2, bots, active, onPick }) {
   const roomId = text(row?.roomId);
   const total = count(row?.nodes);
@@ -39802,7 +40004,7 @@ function LineButton({ row, room: room2, bots, active, onPick }) {
       { className: "bt-wf-line-top" },
       (0, import_react49.createElement)("span", { className: "bt-wf-dot", "data-tone": tone ?? "gray", "aria-hidden": true }),
       (0, import_react49.createElement)("span", { className: "bt-wf-name" }, text(room2?.name) || text(row?.taskLine) || roomId || "—"),
-      chip(tone, lineState(row))
+      chip(tone, row?.queued === true ? t("Queued · #{n}", { n: count(row?.queuePosition) ?? "?" }) : wordOf(LINE_STATUS, row?.status))
     ),
     (0, import_react49.createElement)(
       "span",
@@ -39814,10 +40016,11 @@ function LineButton({ row, room: room2, bots, active, onPick }) {
     )
   );
 }
-function NodeTile({ node }) {
+function NodeTile({ node, onRetry, busy }) {
   const attempt = count(node?.attempt);
   const raw = text(node?.blockedReason);
   const reason = raw === "running" ? "" : raw;
+  const canRetry = text(node?.status) === "blocked" && raw === "human_decision" && text(node?.kind) !== "gate";
   return (0, import_react49.createElement)(
     "div",
     { className: "bt-wf-node", "data-status": text(node?.status) },
@@ -39829,13 +40032,16 @@ function NodeTile({ node }) {
     ),
     attempt !== null && attempt > 1 ? (0, import_react49.createElement)("span", { className: "bt-wf-node-line" }, t("Attempt {n}", { n: attempt })) : null,
     reason ? (0, import_react49.createElement)("span", { className: "bt-wf-node-line bt-wf-node-reason", title: reason }, reason) : null,
-    node?.interrupted ? (0, import_react49.createElement)("span", { className: "bt-wf-node-line" }, t("Interrupted")) : null
+    node?.interrupted ? (0, import_react49.createElement)("span", { className: "bt-wf-node-line" }, t("Interrupted")) : null,
+    canRetry ? actionButton("retry", t("Retry"), onRetry, { busy }) : null
   );
 }
-function GateCard({ gate }) {
+function GateCard({ gate, pending, onAsk, onCancel, onConfirm, busy }) {
   const bound2 = list(gate?.bound);
   const selfReview = list(gate?.selfReview);
   const state = text(gate?.state);
+  const asking = pending?.kind === "sign" && pending?.id === text(gate?.gateId);
+  const signable = state === "open";
   return (0, import_react49.createElement)(
     "div",
     { className: "bt-wf-gate", "data-state": state },
@@ -39845,7 +40051,8 @@ function GateCard({ gate }) {
       (0, import_react49.createElement)("span", { className: "bt-wf-code bt-wf-gate-id" }, text(gate?.gateId) || "—"),
       // `closed` is a gate that has not opened yet: its questions are declared, but
       // nobody is being asked. Only the two states a person acts on get a chip.
-      state === "open" ? chip("warn", t("Waiting for your answer")) : state === "signed" ? chip("ok", t("Signed")) : null
+      state === "open" ? chip("warn", t("Waiting for your answer")) : state === "signed" ? chip("ok", t("Signed")) : null,
+      signable ? actionButton("sign", t("Sign"), () => onAsk("sign", text(gate?.gateId)), { busy }) : null
     ),
     list(gate?.ask).map((item, at) => (0, import_react49.createElement)(
       "div",
@@ -39857,7 +40064,7 @@ function GateCard({ gate }) {
       key: text(item?.path),
       className: "bt-wf-chip",
       title: text(item?.sha256)
-    }, `${text(item?.path)}${item?.changed ? ` · ${t("Changed")}` : ""}`))) : null,
+    }, `${text(item?.path)} · ${shortHash(item?.sha256)}${item?.changed ? ` · ${t("Changed")}` : ""}`))) : null,
     selfReview.length > 0 ? (0, import_react49.createElement)(
       "div",
       { className: "bt-wf-tags" },
@@ -39867,24 +40074,129 @@ function GateCard({ gate }) {
         { key: text(item?.nodeId), className: "bt-wf-self-item" },
         `${text(item?.nodeId)} · ${t("Sampled {n}", { n: count(item?.sampled) ?? 0 })}`
       ))
+    ) : null,
+    asking ? (0, import_react49.createElement)(
+      "div",
+      { className: "bt-wf-confirm", "data-confirm": "sign" },
+      (0, import_react49.createElement)("p", { className: "bt-wf-confirm-q" }, t("Sign this gate")),
+      list(gate?.ask).map((item, at) => (0, import_react49.createElement)("span", { key: at, className: "bt-wf-confirm-line" }, text(item?.q))),
+      (0, import_react49.createElement)("div", { className: "bt-wf-tags" }, bound2.map((item) => (0, import_react49.createElement)("span", {
+        key: text(item?.path),
+        className: "bt-wf-chip",
+        title: text(item?.sha256)
+      }, `${text(item?.path)} · ${shortHash(item?.sha256)}${item?.changed ? ` · ${t("Changed")}` : ""}`))),
+      (0, import_react49.createElement)("p", { className: "bt-wf-confirm-note" }, t("Signing covers exactly these hashes. If an artifact changes, the signature stops applying.")),
+      confirmActions(onCancel, onConfirm, t("Sign"), busy)
     ) : null
   );
 }
-function SeatRow({ seat }) {
+function SeatRow({ seat, pending, onAsk, onCancel, onConfirm, busy }) {
   const said = oneLine(seat?.lastText);
+  const taskId = text(seat?.taskId);
+  const asking = pending?.kind === "interrupt" && pending?.id === taskId;
+  const running = ["queued", "working"].includes(text(seat?.status));
   return (0, import_react49.createElement)(
     "div",
     { className: "bt-wf-seat" },
     (0, import_react49.createElement)(
       "span",
       { className: "bt-wf-seat-head" },
-      (0, import_react49.createElement)("span", { className: "bt-wf-code" }, text(seat?.nodeId) || text(seat?.taskId) || "—"),
-      chip(seat?.blockedReason ? "warn" : TONE[seat?.status] ?? null, wordOf(SEAT_STATUS, seat?.status))
+      (0, import_react49.createElement)("span", { className: "bt-wf-code" }, text(seat?.nodeId) || taskId || "—"),
+      chip(seat?.blockedReason ? "warn" : TONE[seat?.status] ?? null, wordOf(SEAT_STATUS, seat?.status)),
+      running ? actionButton("interrupt", t("Interrupt"), () => onAsk("interrupt", taskId), { busy }) : null
     ),
-    (0, import_react49.createElement)("span", { className: "bt-wf-seat-text", title: text(seat?.lastText) || void 0 }, said || "—")
+    (0, import_react49.createElement)("span", { className: "bt-wf-seat-text", title: text(seat?.lastText) || void 0 }, said || "—"),
+    asking ? (0, import_react49.createElement)(
+      "div",
+      { className: "bt-wf-confirm", "data-confirm": "interrupt" },
+      (0, import_react49.createElement)("p", { className: "bt-wf-confirm-q" }, t("Interrupt this seat")),
+      (0, import_react49.createElement)("span", { className: "bt-wf-confirm-line" }, `${text(seat?.nodeId) || "—"} · ${taskId || "—"}`),
+      said ? (0, import_react49.createElement)("span", { className: "bt-wf-confirm-line bt-wf-confirm-said" }, said) : null,
+      (0, import_react49.createElement)("p", { className: "bt-wf-confirm-note" }, t("The node becomes waiting for you; the run goes on and Retry can pick it up.")),
+      confirmActions(onCancel, onConfirm, t("Interrupt"), busy)
+    ) : null
   );
 }
-function LineDetail({ row, room: room2, bots, Section: Section2 }) {
+function CleanSection({ Section: Section2, clean, busy, pending, onCheck, onAsk, onCancel, onConfirm }) {
+  const candidates = list(clean?.cleanable ?? clean?.candidates);
+  const skipped = list(clean?.skipped);
+  const trash = clean?.trash;
+  const applied = list(clean?.moved);
+  const asking = pending?.kind === "clean";
+  return (0, import_react49.createElement)(
+    Section2,
+    {
+      title: t("Clean up"),
+      action: actionButton("clean-check", t("Check what can be cleaned"), onCheck, { busy })
+    },
+    clean === null ? (0, import_react49.createElement)("p", { className: "bt-set-hint bt-wf-hint" }, t("Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.")) : [
+      (0, import_react49.createElement)(
+        "div",
+        { key: "counts", className: "bt-wf-tags" },
+        (0, import_react49.createElement)("span", { className: "bt-wf-total" }, t("Directories · {count}", { count: candidates.length })),
+        count(clean?.totalBytes) === null ? null : (0, import_react49.createElement)("span", { className: "bt-wf-meta-v" }, bytesOf(clean.totalBytes)),
+        trash === void 0 || trash === null ? null : chip(null, `${t("Trash")} ${count(trash.count) ?? 0} · ${bytesOf(trash.bytes)}`)
+      ),
+      applied.length === 0 ? null : (0, import_react49.createElement)(
+        "div",
+        { key: "moved", className: "bt-wf-tags" },
+        chip("ok", t("Moved {count} directories into the trash.", { count: applied.length }))
+      ),
+      candidates.length === 0 ? (0, import_react49.createElement)("p", { key: "empty", className: "bt-set-hint bt-wf-hint" }, t("Nothing to clean.")) : (0, import_react49.createElement)("div", { key: "list", className: "bt-wf-clean-list" }, candidates.map((item) => (0, import_react49.createElement)(
+        "div",
+        {
+          key: `${text(item?.dir)}|${text(item?.kind)}`,
+          className: "bt-wf-clean-row"
+        },
+        (0, import_react49.createElement)(
+          "span",
+          { className: "bt-wf-clean-name", title: text(item?.dir) || void 0 },
+          text(item?.line) || text(item?.runId) || text(item?.roomId) || "—"
+        ),
+        (0, import_react49.createElement)("span", { className: "bt-wf-code" }, text(item?.roomId) || "—"),
+        chip(TONE[text(item?.kind)] ?? null, wordOf(DIR_KIND, item?.kind)),
+        (0, import_react49.createElement)("span", { className: "bt-wf-clean-size" }, bytesOf(item?.bytes))
+      ))),
+      skipped.length === 0 ? null : (0, import_react49.createElement)(
+        "div",
+        { key: "skipped", className: "bt-wf-clean-list bt-wf-clean-skipped" },
+        (0, import_react49.createElement)("span", { className: "bt-wf-clean-head" }, `${t("Not deleted")} · ${skipped.length}`),
+        skipped.map((item) => (0, import_react49.createElement)(
+          "div",
+          {
+            key: `skip|${text(item?.dir)}|${text(item?.kind)}`,
+            className: "bt-wf-clean-row"
+          },
+          (0, import_react49.createElement)(
+            "span",
+            { className: "bt-wf-clean-name", title: text(item?.dir) || void 0 },
+            text(item?.line) || text(item?.runId) || text(item?.roomId) || "—"
+          ),
+          chip(TONE[text(item?.kind)] ?? null, wordOf(DIR_KIND, item?.kind)),
+          chip(null, t("Not deleted"))
+        ))
+      ),
+      candidates.length === 0 || asking ? null : (0, import_react49.createElement)(
+        "div",
+        { key: "apply", className: "bt-wf-tags" },
+        actionButton("clean-apply", t("Move to the trash"), () => onAsk("clean", "apply"), { busy, tone: "danger" })
+      ),
+      asking ? (0, import_react49.createElement)(
+        "div",
+        { key: "confirm", className: "bt-wf-confirm", "data-confirm": "clean" },
+        (0, import_react49.createElement)(
+          "p",
+          { className: "bt-wf-confirm-q" },
+          t("Move {count} directories ({size}) to the trash?", { count: candidates.length, size: bytesOf(clean?.totalBytes) })
+        ),
+        (0, import_react49.createElement)("span", { className: "bt-wf-confirm-line" }, t("Nothing is deleted: each directory moves into .trash. A running line and an unreadable directory are never in this list.")),
+        confirmActions(onCancel, onConfirm, t("Move to the trash"), busy)
+      ) : null,
+      text(clean?.restore) === "" ? null : (0, import_react49.createElement)("p", { key: "restore", className: "bt-set-hint bt-wf-hint" }, t("Restore: move a directory back out of .trash."))
+    ]
+  );
+}
+function LineDetail({ row, room: room2, bots, Section: Section2, pending, busy, onAsk, onCancel, onConfirm, onRetry, onStop }) {
   const engine = room2?.engine;
   const nodes = list(engine?.nodes);
   const gates = list(engine?.gates);
@@ -39894,6 +40206,9 @@ function LineDetail({ row, room: room2, bots, Section: Section2 }) {
   const budget = count(row?.budget);
   const builder = bots[text(row?.ownerBot)]?.name;
   const tone = row?.queued === true ? "warn" : TONE[row?.status] ?? null;
+  const roomId = text(row?.roomId);
+  const stoppable = text(row?.status) === "running" || text(row?.status) === "paused";
+  const stopped = pending?.kind === "stop" && pending?.id === roomId;
   return (0, import_react49.createElement)(
     "div",
     { className: "bt-wf-detail" },
@@ -39903,8 +40218,9 @@ function LineDetail({ row, room: room2, bots, Section: Section2 }) {
       (0, import_react49.createElement)(
         "div",
         { className: "bt-wf-title-row" },
-        (0, import_react49.createElement)("span", { className: "bt-wf-title" }, text(room2?.name) || text(row?.taskLine) || text(row?.roomId) || "—"),
-        chip(tone, lineState(row))
+        (0, import_react49.createElement)("span", { className: "bt-wf-title" }, text(room2?.name) || text(row?.taskLine) || roomId || "—"),
+        chip(tone, row?.queued === true ? t("Queued · #{n}", { n: count(row?.queuePosition) ?? "?" }) : wordOf(LINE_STATUS, row?.status)),
+        stoppable ? actionButton("stop", t("Stop this line"), () => onStop(roomId), { busy, tone: "danger" }) : null
       ),
       (0, import_react49.createElement)(
         "div",
@@ -39916,23 +40232,61 @@ function LineDetail({ row, room: room2, bots, Section: Section2 }) {
         budget === null ? null : meta(t("Budget"), `${Math.round(budget * 100)}%`),
         row?.queued === true ? meta(t("Queued"), `#${count(row?.queuePosition) ?? "?"}`) : null
       ),
-      text(row?.panelLine) ? (0, import_react49.createElement)("p", { className: "bt-wf-panel" }, text(row.panelLine)) : null
+      text(row?.panelLine) ? (0, import_react49.createElement)("p", { className: "bt-wf-panel" }, text(row.panelLine)) : null,
+      stopped ? (0, import_react49.createElement)(
+        "div",
+        { className: "bt-wf-confirm", "data-confirm": "stop" },
+        (0, import_react49.createElement)("p", { className: "bt-wf-confirm-q" }, t("Stop this line")),
+        (0, import_react49.createElement)(
+          "span",
+          { className: "bt-wf-confirm-line" },
+          `${text(room2?.name) || roomId || "—"} · ${text(row?.taskLine) || text(row?.runId) || "—"}`
+        ),
+        (0, import_react49.createElement)("p", { className: "bt-wf-confirm-note" }, t("The run is marked failed and its seats go back. Other lines are not touched; clean a finished line instead.")),
+        confirmActions(onCancel, () => onConfirm("stop", roomId, null), t("Stop"), busy)
+      ) : null
     ),
     (0, import_react49.createElement)(
       Section2,
       { title: t("Nodes") },
-      nodes.length === 0 ? (0, import_react49.createElement)("p", { className: "bt-set-hint bt-wf-hint" }, t("This line has no node detail yet.")) : (0, import_react49.createElement)("div", { className: "bt-wf-grid" }, nodes.map((node) => NodeTile({ key: text(node?.id), node })))
+      nodes.length === 0 ? (0, import_react49.createElement)("p", { className: "bt-set-hint bt-wf-hint" }, t("This line has no node detail yet.")) : (0, import_react49.createElement)("div", { className: "bt-wf-grid" }, nodes.map((node) => NodeTile({
+        key: text(node?.id),
+        node,
+        busy,
+        onRetry: () => onRetry(text(node?.id))
+      })))
     ),
-    gates.length === 0 ? null : (0, import_react49.createElement)(Section2, { title: t("Gates") }, gates.map((gate) => GateCard({ key: text(gate?.gateId), gate }))),
+    gates.length === 0 ? null : (0, import_react49.createElement)(Section2, { title: t("Gates") }, gates.map((gate) => GateCard({
+      key: text(gate?.gateId),
+      gate,
+      pending,
+      busy,
+      onAsk,
+      onCancel,
+      onConfirm: () => onConfirm("sign", text(gate?.gateId), gate)
+    }))),
     (0, import_react49.createElement)(
       Section2,
       { title: t("Seats") },
-      seats.length === 0 ? (0, import_react49.createElement)("p", { className: "bt-set-hint bt-wf-hint" }, t("No seat has spoken yet.")) : seats.map((seat, at) => SeatRow({ key: text(seat?.taskId) || String(at), seat }))
+      seats.length === 0 ? (0, import_react49.createElement)("p", { className: "bt-set-hint bt-wf-hint" }, t("No seat has spoken yet.")) : seats.map((seat, at) => SeatRow({
+        key: text(seat?.taskId) || String(at),
+        seat,
+        pending,
+        busy,
+        onAsk,
+        onCancel,
+        onConfirm: () => onConfirm("interrupt", text(seat?.taskId), seat)
+      }))
     )
   );
 }
-function WorkflowPage({ roster, focusId = null, Section: Section2 = PlainSection }) {
+function WorkflowPage({ roster, focusId = null, actions = {}, Section: Section2 = PlainSection }) {
   const [picked, setPicked] = (0, import_react49.useState)(focusId);
+  const [pending, setPending] = (0, import_react49.useState)(null);
+  const [busy, setBusy] = (0, import_react49.useState)(false);
+  const [error, setError] = (0, import_react49.useState)(null);
+  const [notice, setNotice] = (0, import_react49.useState)(null);
+  const [clean, setClean] = (0, import_react49.useState)(null);
   const lines = list(roster?.engineRuns);
   const rooms = roster?.roomsById ?? {};
   const bots = roster?.byId ?? {};
@@ -39942,6 +40296,103 @@ function WorkflowPage({ roster, focusId = null, Section: Section2 = PlainSection
   const queued = lines.filter((row) => row?.queued === true).length;
   const waiting = lines.reduce((sum, row) => sum + (count(row?.human) ?? 0), 0);
   const blocked = lines.reduce((sum, row) => sum + (count(row?.blocked) ?? 0), 0);
+  const act = (name, ...args) => {
+    const call2 = actions?.[name];
+    if (typeof call2 !== "function") throw Object.assign(new Error(t("This window cannot send that action.")), { code: "bot/refused" });
+    return call2(...args);
+  };
+  const send = async (work, done) => {
+    if (busy === true) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const value = await work();
+      if (done !== void 0) await done(value);
+    } catch (failure) {
+      setError(refusalOf(failure));
+    } finally {
+      setBusy(false);
+      try {
+        await Promise.resolve(actions?.refreshTeam?.());
+      } catch {
+      }
+    }
+  };
+  const ask = async (kind, id) => {
+    if (busy === true) return;
+    setError(null);
+    setNotice(null);
+    if (kind === "sign") {
+      try {
+        await Promise.resolve(actions?.refreshTeam?.());
+      } catch {
+      }
+    }
+    setPending({ kind, id });
+  };
+  const cancel = () => {
+    if (busy === true) return;
+    setPending(null);
+  };
+  const confirm = (kind, id, card) => {
+    if (busy === true) return;
+    if (kind === "sign") {
+      const roomId = text(line?.roomId);
+      return send(
+        () => act("gateSign", roomId, id, boundOf(card)),
+        () => {
+          setPending(null);
+          setNotice(t("Signed {gate}.", { gate: id }));
+        }
+      );
+    }
+    if (kind === "interrupt") {
+      const roomId = text(line?.roomId);
+      return send(
+        () => act("interruptSeat", roomId, id),
+        () => {
+          setPending(null);
+          setNotice(t("Interrupted {task}.", { task: id }));
+        }
+      );
+    }
+    if (kind === "stop") {
+      return send(
+        () => act("engineStopLine", { roomId: id, reason: "stopped from the workflow page" }),
+        (value) => {
+          setPending(null);
+          setNotice(t("Stopped: {line} is now {status}.", {
+            line: text(line?.taskLine) || id,
+            status: text(value?.status) || "failed"
+          }));
+        }
+      );
+    }
+    if (kind === "clean") {
+      return send(
+        () => act("engineClean", { apply: true }),
+        async (value) => {
+          setPending(null);
+          setNotice(t("Moved {count} directories into the trash.", { count: list(value?.moved).length }));
+          try {
+            setClean(await act("engineClean", {}));
+          } catch {
+            setClean(null);
+          }
+        }
+      );
+    }
+    return void 0;
+  };
+  const checkClean = () => send(
+    () => act("engineClean", {}),
+    (value) => setClean(value === void 0 ? null : value)
+  );
+  const retry = (nodeId) => {
+    const roomId = text(line?.roomId);
+    return send(() => act("retryNode", roomId, nodeId), () => setNotice(t("Retried {node}.", { node: nodeId })));
+  };
   const summary = (0, import_react49.createElement)(
     "div",
     { className: "bt-wf-summary" },
@@ -39951,11 +40402,32 @@ function WorkflowPage({ roster, focusId = null, Section: Section2 = PlainSection
     waiting > 0 ? chip("warn", `${t("Waiting for your answer")} ${waiting}`) : null,
     blocked > 0 ? chip("bad", `${t("Blocked")} ${blocked}`) : null
   );
+  const feedback = [
+    error === null ? null : (0, import_react49.createElement)(
+      "div",
+      { key: "error", className: "bt-wf-error", role: "alert" },
+      (0, import_react49.createElement)("span", { className: "bt-wf-code" }, error.code),
+      (0, import_react49.createElement)("span", null, error.message)
+    ),
+    notice === null ? null : (0, import_react49.createElement)("div", { key: "notice", className: "bt-wf-notice", role: "status" }, notice)
+  ];
+  const cleanSection = (0, import_react49.createElement)(CleanSection, {
+    key: "clean",
+    Section: Section2,
+    clean,
+    busy,
+    pending,
+    onCheck: checkClean,
+    onAsk: ask,
+    onCancel: cancel,
+    onConfirm: () => confirm("clean", "apply", null)
+  });
   if (lines.length === 0) {
     return (0, import_react49.createElement)(
       "div",
       { className: "bt-wf-root" },
       summary,
+      feedback,
       (0, import_react49.createElement)(
         "div",
         { className: "bt-set-section" },
@@ -39965,13 +40437,15 @@ function WorkflowPage({ roster, focusId = null, Section: Section2 = PlainSection
           (0, import_react49.createElement)("p", null, t("No task lines are running.")),
           (0, import_react49.createElement)("p", { className: "bt-set-hint" }, t("A Main Bot starts a task line with engine_start."))
         )
-      )
+      ),
+      cleanSection
     );
   }
   return (0, import_react49.createElement)(
     "div",
     { className: "bt-wf-root" },
     summary,
+    feedback,
     (0, import_react49.createElement)(
       "div",
       { className: "bt-wf" },
@@ -39987,8 +40461,21 @@ function WorkflowPage({ roster, focusId = null, Section: Section2 = PlainSection
           onPick: () => setPicked(row?.roomId)
         }))
       ),
-      line === void 0 ? (0, import_react49.createElement)("p", { className: "bt-set-hint" }, t("No task lines are running.")) : LineDetail({ row: line, room: roomOf(line?.roomId), bots, Section: Section2 })
-    )
+      line === void 0 ? (0, import_react49.createElement)("p", { className: "bt-set-hint" }, t("No task lines are running.")) : LineDetail({
+        row: line,
+        room: roomOf(line?.roomId),
+        bots,
+        Section: Section2,
+        pending,
+        busy,
+        onAsk: ask,
+        onCancel: cancel,
+        onConfirm: confirm,
+        onRetry: retry,
+        onStop: (roomId) => ask("stop", roomId)
+      })
+    ),
+    cleanSection
   );
 }
 var WORKFLOW_CSS = `
@@ -39999,6 +40486,9 @@ var WORKFLOW_CSS = `
 .bt-wf-chip[data-tone=ok]{background:color-mix(in srgb,var(--bt-green) 14%,transparent);color:var(--bt-green)}
 .bt-wf-chip[data-tone=warn]{background:color-mix(in srgb,var(--bt-warn) 14%,transparent);color:var(--bt-warn)}
 .bt-wf-chip[data-tone=bad]{background:color-mix(in srgb,var(--bt-danger) 14%,transparent);color:var(--bt-danger)}
+.bt-wf-error{display:flex;align-items:baseline;gap:8px;padding:9px 12px;border-radius:10px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12.5px;line-height:18px}
+.bt-wf-error .bt-wf-code{color:inherit;flex:none}
+.bt-wf-notice{padding:9px 12px;border-radius:10px;background:color-mix(in srgb,var(--bt-green) 10%,transparent);color:var(--bt-green);font-size:12.5px;line-height:18px}
 .bt-wf{display:grid;grid-template-columns:minmax(210px,280px) minmax(0,1fr);gap:12px;align-items:start}
 .bt-wf-lines{display:flex;flex-direction:column;gap:2px;padding:5px}
 .bt-wf-line{display:flex;flex-direction:column;gap:3px;width:100%;padding:8px 9px;border:0;border-radius:10px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
@@ -40014,7 +40504,7 @@ var WORKFLOW_CSS = `
 .bt-wf-dot[data-tone=bad]{background:var(--bt-danger)}
 .bt-wf-detail{display:flex;flex-direction:column;gap:12px;min-width:0}
 .bt-wf-detail-head{display:flex;flex-direction:column;gap:6px;min-width:0}
-.bt-wf-title-row{display:flex;align-items:center;gap:8px;min-width:0}
+.bt-wf-title-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .bt-wf-title{font-size:15px;font-weight:600;color:var(--bt-ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-wf-metas{display:flex;flex-wrap:wrap;gap:2px 14px;min-width:0}
 .bt-wf-meta{display:inline-flex;align-items:baseline;gap:5px;min-width:0}
@@ -40023,7 +40513,7 @@ var WORKFLOW_CSS = `
 .bt-wf-panel{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-wf-hint{margin:0;padding:10px 12px}
 .bt-wf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:6px;padding:8px}
-.bt-wf-node{display:flex;flex-direction:column;gap:2px;min-width:0;padding:7px 9px;border:.5px solid var(--bt-line);border-left:3px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card)}
+.bt-wf-node{display:flex;flex-direction:column;gap:3px;min-width:0;padding:7px 9px;border:.5px solid var(--bt-line);border-left:3px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card)}
 .bt-wf-node[data-status=passed]{border-left-color:var(--bt-green)}
 .bt-wf-node[data-status=active]{border-left-color:var(--bt-accent)}
 .bt-wf-node[data-status=blocked]{border-left-color:var(--bt-danger)}
@@ -40034,21 +40524,37 @@ var WORKFLOW_CSS = `
 .bt-wf-node-state{font-size:11px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-wf-node-line{font-size:11px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-wf-node-reason{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-warn)}
+.bt-wf-node .bt-wf-act{align-self:flex-start;margin-top:2px;height:22px;padding:0 8px;font-size:11.5px}
 .bt-wf-gate{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-bottom:.5px solid var(--bt-line)}
 .bt-wf-gate:last-child{border-bottom:0}
-.bt-wf-gate-head{display:flex;align-items:center;gap:8px;min-width:0}
+.bt-wf-gate-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .bt-wf-gate-id{font-size:12px;color:var(--bt-ink)}
 .bt-wf-ask{display:flex;flex-direction:column;gap:1px;min-width:0}
 .bt-wf-ask-q{font-size:12.5px;color:var(--bt-ink);line-height:18px}
 .bt-wf-ask-no{font-size:11.5px;color:var(--bt-ink-3);line-height:16px}
 .bt-wf-tags{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
 .bt-wf-self-item{font-size:11.5px;color:var(--bt-ink-2)}
-.bt-wf-seat{display:flex;flex-direction:column;gap:3px;padding:9px 12px;border-bottom:.5px solid var(--bt-line)}
+.bt-wf-seat{display:flex;flex-direction:column;gap:4px;padding:9px 12px;border-bottom:.5px solid var(--bt-line)}
 .bt-wf-seat:last-child{border-bottom:0}
-.bt-wf-seat-head{display:flex;align-items:center;gap:8px;min-width:0}
+.bt-wf-seat-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .bt-wf-seat-text{font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-wf-confirm{display:flex;flex-direction:column;gap:6px;margin:2px 0;padding:10px 12px;border:.5px solid var(--bt-line-2);border-radius:10px;background:var(--bt-hover)}
+.bt-wf-confirm-q{margin:0;font-size:12.5px;font-weight:560;color:var(--bt-ink)}
+.bt-wf-confirm-line{font-size:11.5px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-wf-confirm-said{color:var(--bt-ink-3)}
+.bt-wf-confirm-note{margin:0;font-size:11.5px;line-height:17px;color:var(--bt-ink-3)}
+.bt-wf-confirm-actions{display:flex;justify-content:flex-end;gap:6px}
+.bt-wf-act{height:24px;padding:0 10px;font-size:12px}
+.bt-wf-danger{color:var(--bt-danger)}
 .bt-wf-empty{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:16px 14px}
 .bt-wf-empty p{margin:0;font-size:13px;color:var(--bt-ink)}
+.bt-wf-clean-list{display:flex;flex-direction:column;gap:1px;padding:6px 0}
+.bt-wf-clean-head{font-size:11.5px;color:var(--bt-ink-3);padding:2px 12px}
+.bt-wf-clean-row{display:flex;align-items:center;gap:8px;min-width:0;padding:5px 12px}
+.bt-wf-clean-name{flex:1;min-width:0;font-size:12px;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-wf-clean-size{font-size:11.5px;color:var(--bt-ink-3);white-space:nowrap}
+.bt-wf-clean-skipped{opacity:.8;border-top:.5px solid var(--bt-line)}
+.bt-wf-section-actions{display:flex;gap:6px}
 @media (max-width:860px){.bt-wf{grid-template-columns:minmax(0,1fr)}}
 `;
 
@@ -43417,7 +43923,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         return (0, import_react59.createElement)(SchedulesPage, { key: request("schedules")?.key ?? "schedules", roster, actions, start: request("schedules")?.id });
       // `id` names the line to open first, for the group chat's way in.
       case "workflows":
-        return (0, import_react59.createElement)(WorkflowPage, { roster, focusId: id, Section: SetSection });
+        return (0, import_react59.createElement)(WorkflowPage, { roster, actions, focusId: id, Section: SetSection });
       case "connectors":
         return (0, import_react59.createElement)(ConnectorsPage, { roster, actions });
       case "im":
@@ -47676,7 +48182,7 @@ var splitSpeech = (text2, limit = 800) => {
   }
   return chunks;
 };
-var bytesOf = (base64) => {
+var bytesOf2 = (base64) => {
   const text2 = atob(base64);
   const bytes = new Uint8Array(text2.length);
   for (let index = 0; index < text2.length; index += 1) bytes[index] = text2.charCodeAt(index);
@@ -47693,7 +48199,7 @@ var playClip = (clip2, signal) => new Promise((resolve2) => {
   }
   let url;
   try {
-    url = URL.createObjectURL(new Blob([bytesOf(clip2.audioBase64)], { type: clip2.mediaType || "audio/wav" }));
+    url = URL.createObjectURL(new Blob([bytesOf2(clip2.audioBase64)], { type: clip2.mediaType || "audio/wav" }));
   } catch {
     resolve2("failed");
     return;
@@ -53864,6 +54370,9 @@ function apply(ctx) {
   };
   const actions = {
     ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded }),
+    // A page that is about to sign a gate reads the team once more first: the hashes it
+    // shows are the ones the signature will cover.
+    refreshTeam: () => pull(),
     // The files a group row names open DSH's own review tab for that turn. The tab reads
     // the changes of the Session the shell shows, so that Session is opened first; the same
     // call then retries until its right column is mounted. This jump is the one place a

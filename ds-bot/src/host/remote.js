@@ -156,6 +156,12 @@ export function createRemoteService(rt) {
       if (name === 'folder-pick') {
         return { ok: false, error: { code: 'bot/refused', message: 'Folders are chosen in a window on the computer', details: {} } }
       }
+      // Ops actions that end or move work stay on the computer that owns the host; a
+      // remote or MCP caller must not drive them. Signing and interrupting are not here:
+      // they are ordinary goal controls that a paired phone may still send.
+      if (name === 'engine-stop' || name === 'engine-clean') {
+        return { ok: false, error: { code: 'bot/refused', message: 'Task lines are stopped and cleaned in a window on the computer', details: {} } }
+      }
       return plain(await rt.channelCall(name, payload ?? {}, signal))
     }
 

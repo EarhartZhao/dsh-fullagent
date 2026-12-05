@@ -776,7 +776,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
       case 'groups': return h(GroupsPage, { roster, actions, run })
       case 'schedules': return h(SchedulesPage, { key: request('schedules')?.key ?? 'schedules', roster, actions, start: request('schedules')?.id })
       // `id` names the line to open first, for the group chat's way in.
-      case 'workflows': return h(WorkflowPage, { roster, focusId: id, Section: SetSection })
+      case 'workflows': return h(WorkflowPage, { roster, actions, focusId: id, Section: SetSection })
       case 'connectors': return h(ConnectorsPage, { roster, actions })
       case 'im': return h(ImPage, { roster, actions })
       case 'phone': return h(PhonePage, { roster, actions, Section: SetSection, Row: SetRow })

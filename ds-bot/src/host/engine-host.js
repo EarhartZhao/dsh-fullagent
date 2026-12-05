@@ -497,6 +497,18 @@ export async function stopEngineLine(rt, input = {}) {
 // paused line, never a directory whose state cannot be read, and never `rm -rf`: a move
 // into `.trash` is reversible, and a cleanup mistake here costs the whole batch.
 export async function cleanEngineRuns(rt, input = {}) {
+  // The Main Bot's tool and the workflow page's route both reach this function, so the
+  // shapes are checked here: a value the code would otherwise coerce ("yes" reading as a
+  // dry run) must be refused by name instead of quietly doing something else.
+  if (input?.apply !== undefined && typeof input.apply !== 'boolean') {
+    return { ok: false, code: 'bot/invalid', message: '"apply" must be true or false; anything else is refused rather than guessed.' }
+  }
+  if (input?.olderThanMs !== undefined && (!Number.isFinite(input.olderThanMs) || input.olderThanMs < 0)) {
+    return { ok: false, code: 'bot/invalid', message: '"olderThanMs" must be a number of milliseconds, zero or more.' }
+  }
+  if (input?.roomId !== undefined && typeof input.roomId !== 'string') {
+    return { ok: false, code: 'bot/invalid', message: '"roomId" must be a string.' }
+  }
   const apply = input.apply === true
   const olderThanMs = Number.isFinite(input.olderThanMs) && input.olderThanMs > 0 ? Math.floor(input.olderThanMs) : 0
   const roomFilter = typeof input.roomId === 'string' && input.roomId.trim() !== '' ? input.roomId.trim() : undefined

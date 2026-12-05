@@ -223,6 +223,13 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     stopRoomWork: roomId => after(call('stop-room-work', { roomId })),
     goalDraft: (roomId, text) => after(call('goal-draft', { roomId, text })),
     goalControl: (roomId, goalId, action, stopWork) => after(call('goal-control', { roomId, goalId, action, ...(stopWork ? { stopWork: true } : {}) })),
+    // The workflow page's actions. Each one only sends the request: the host decides, and
+    // a refusal comes back unchanged for the page to show.
+    gateSign: (roomId, gateId, bound) => after(call('goal-control', { roomId, gateId, action: 'sign', bound })),
+    interruptSeat: (roomId, taskId) => after(call('goal-control', { roomId, taskId, action: 'interrupt' })),
+    retryNode: (roomId, nodeId) => after(call('goal-control', { roomId, nodeId, action: 'retry' })),
+    engineStopLine: input => after(call('engine-stop', input)),
+    engineClean: input => after(call('engine-clean', input)),
     // The group task board: the user's note is kept on the task and posted to the
     // group as a user message that calls its owner; cancelling is the panel's own.
     taskNote: (roomId, id, text) => after(call('task-note', { roomId, id, text })),
